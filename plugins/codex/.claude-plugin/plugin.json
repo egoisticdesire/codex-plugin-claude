@@ -1,5 +1,6 @@
 {
   "name": "codex",
+  "icon": "./assets/logo.svg",
   "version": "1.0.6",
   "description": "Unofficial fork of OpenAI’s Codex plugin for Claude Code. Review code and delegate tasks to Codex.",
   "author": {
