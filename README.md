@@ -143,7 +143,7 @@ Examples:
 /codex:rescue investigate why the tests started failing
 /codex:rescue fix the failing test with the smallest safe patch
 /codex:rescue --resume apply the top fix from the last run
-/codex:rescue --model gpt-5.4-mini --effort medium investigate the flaky integration test
+/codex:rescue --model gpt-6.2-sol --effort medium investigate the flaky integration test
 /codex:rescue --model spark fix the issue quickly
 /codex:rescue --background investigate the regression
 ```
@@ -267,10 +267,13 @@ The Codex plugin wraps the [Codex app server](https://developers.openai.com/code
 
 ### Common Configurations
 
-If you want to change the default reasoning effort or the default model that gets used by the plugin, you can define that inside your user-level or project-level `config.toml`. For example to always use `gpt-5.4-mini` on `high` for a specific project you can add the following to a `.codex/config.toml` file at the root of the directory you started Claude in:
+By default, Codex uses its configured model and reasoning effort. The internal
+`codex-prompting` skill helps Claude prepare a request without making an extra model call.
+To set project defaults, add the following example to `.codex/config.toml` if your account
+supports GPT-6.2 Sol.
 
 ```toml
-model = "gpt-5.4-mini"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 ```
 
