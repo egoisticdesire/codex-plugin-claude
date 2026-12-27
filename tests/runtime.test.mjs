@@ -4,7 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
@@ -2103,27 +2103,28 @@ test("session start cleans up dead stale broker state without touching live brok
   assert.notEqual(loadBrokerSession(repo), null);
   assert.notEqual(loadBrokerSession(liveRepo), null);
 
-  for (const cwd of [repo, liveRepo]) {
-    const result = run("node", [SESSION_HOOK], {
-      cwd,
-      timeout: 5000,
-      input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "sess-start", cwd })
+  // Let the test server accept connections while the hook probes the live broker.
+  async function runSessionStart(cwd, sessionId) {
+    const stdout = await new Promise((resolve, reject) => {
+      const hook = execFile(process.execPath, [SESSION_HOOK], { cwd, timeout: 5000 }, (error, output) => {
+        if (error) reject(error);
+        else resolve(output);
+      });
+      hook.stdin.on("error", reject);
+      hook.stdin.end(JSON.stringify({ hook_event_name: "SessionStart", session_id: sessionId, cwd }));
     });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, "");
+    assert.equal(stdout, "");
   }
+
+  await runSessionStart(repo, "sess-start");
+  await runSessionStart(liveRepo, "sess-start");
   assert.equal(loadBrokerSession(repo), null);
   assert.equal(loadBrokerSession(liveRepo)?.endpoint, liveEndpoint);
   if (process.platform !== "win32" && process.getuid() !== 0) {
     fs.chmodSync(liveDir, 0o000);
     try {
       assert.throws(() => fs.lstatSync(liveSocketPath), { code: /^(EACCES|EPERM)$/ });
-      const result = run("node", [SESSION_HOOK], {
-        cwd: liveRepo,
-        timeout: 5000,
-        input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "restricted", cwd: liveRepo })
-      });
-      assert.equal(result.status, 0, result.stderr);
+      await runSessionStart(liveRepo, "restricted");
       assert.equal(loadBrokerSession(liveRepo)?.endpoint, liveEndpoint);
     } finally {
       fs.chmodSync(liveDir, 0o700);
