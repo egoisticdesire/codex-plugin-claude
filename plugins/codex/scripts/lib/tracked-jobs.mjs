@@ -3,7 +3,7 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { getProcessIdentity } from "./process.mjs";
-import { readJobFile, resolveJobFile, resolveJobLogFile, updateState, writeJobFile } from "./state.mjs";
+import { readJobFile, resolveJobFile, resolveJobLogFile, updateState, withStateLock, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -13,11 +13,21 @@ export function nowIso() {
 
 function normalizeProgressEvent(value) {
   if (value && typeof value === "object" && !Array.isArray(value)) {
+    const threadArchived =
+      value.threadArchived === true || value.threadArchived === false || value.threadArchived === "unknown"
+        ? value.threadArchived
+        : undefined;
+    const threadArchiveObservedAt =
+      typeof value.threadArchiveObservedAt === "string" && value.threadArchiveObservedAt.trim()
+        ? value.threadArchiveObservedAt.trim()
+        : null;
     return {
       message: String(value.message ?? "").trim(),
       phase: typeof value.phase === "string" && value.phase.trim() ? value.phase.trim() : null,
       threadId: typeof value.threadId === "string" && value.threadId.trim() ? value.threadId.trim() : null,
       turnId: typeof value.turnId === "string" && value.turnId.trim() ? value.turnId.trim() : null,
+      threadArchived,
+      threadArchiveObservedAt,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
       logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
@@ -29,6 +39,8 @@ function normalizeProgressEvent(value) {
     phase: null,
     threadId: null,
     turnId: null,
+    threadArchived: undefined,
+    threadArchiveObservedAt: null,
     stderrMessage: String(value ?? "").trim(),
     logTitle: null,
     logBody: null
@@ -79,10 +91,12 @@ export function createJobRecord(base, options = {}) {
   };
 }
 
-export function createJobProgressUpdater(workspaceRoot, jobId) {
+export function createJobProgressUpdater(workspaceRoot, jobId, resumable = true) {
   let lastPhase = null;
   let lastThreadId = null;
   let lastTurnId = null;
+  let lastThreadArchived = undefined;
+  let lastArchiveObservedAt = null;
 
   return (event) => {
     const normalized = normalizeProgressEvent(event);
@@ -107,10 +121,27 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       changed = true;
     }
 
+    if (
+      normalized.threadArchived !== undefined &&
+      (normalized.threadArchived !== lastThreadArchived || normalized.threadArchiveObservedAt !== lastArchiveObservedAt)
+    ) {
+      lastThreadArchived = normalized.threadArchived;
+      lastArchiveObservedAt = normalized.threadArchiveObservedAt;
+      patch.threadArchived = normalized.threadArchived;
+      if (normalized.threadArchiveObservedAt) {
+        patch.threadArchiveObservedAt = normalized.threadArchiveObservedAt;
+      }
+      changed = true;
+    }
+
     if (!changed) {
       return;
     }
 
+    // A durable thread can be observed before the resume attempt starts a turn.
+    if (lastThreadArchived !== undefined) {
+      patch.resumable = resumable && Boolean(lastTurnId);
+    }
     updateState(workspaceRoot, (state) => {
       const timestamp = nowIso();
       const index = state.jobs.findIndex((entry) => entry.id === jobId);
@@ -181,12 +212,26 @@ function persistFinalJobIfNotCancelled(workspaceRoot, jobId, patch, fullRecord, 
       return;
     }
     const existing = state.jobs[index];
-    if (existing?.status === "cancelled") {
-      cancelled = true;
-      return;
-    }
     const storedJob = readStoredJobOrNull(workspaceRoot, jobId);
-    if (storedJob?.status === "cancelled") {
+    if (existing?.status === "cancelled" || storedJob?.status === "cancelled") {
+      // Rollback may finish after cancellation. Only refresh the shared archive observation.
+      const target = fullRecord.threadId;
+      if (target && (!existing.threadId || existing.threadId === target) &&
+          (!storedJob?.threadId || storedJob.threadId === target) &&
+          patch.threadArchived !== undefined &&
+          patch.threadArchiveObservedAt > (existing.threadArchiveObservedAt ?? "") &&
+          patch.threadArchiveObservedAt > (storedJob?.threadArchiveObservedAt ?? "")) {
+        const observation = {
+          threadId: target,
+          ...(!existing.turnId && !storedJob?.turnId ? { resumable: false } : {}),
+          threadArchived: patch.threadArchived,
+          threadArchiveObservedAt: patch.threadArchiveObservedAt
+        };
+        state.jobs[index] = { ...existing, ...observation };
+        if (storedJob) {
+          writeJobFile(workspaceRoot, jobId, { ...storedJob, ...observation });
+        }
+      }
       cancelled = true;
       return;
     }
@@ -230,8 +275,15 @@ function persistFinalJobIfNotCancelled(workspaceRoot, jobId, patch, fullRecord, 
     }
 
     writeJobFile(workspaceRoot, jobId, resolvedFullRecord);
+    const baseExisting =
+      existing && !Object.prototype.hasOwnProperty.call(resolvedFullRecord, "threadArchived")
+        ? (() => {
+            const { threadArchived: _a, threadArchiveObservedAt: _t, ...rest } = existing;
+            return rest;
+          })()
+        : existing;
     state.jobs[index] = {
-      ...existing,
+      ...baseExisting,
       ...resolvedPatch,
       updatedAt: timestamp
     };
@@ -352,59 +404,84 @@ export async function runTrackedJob(job, runner, options = {}) {
     };
   }
 
-  try {
-    const execution = await runner();
-    const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
-    const completedAt = nowIso();
-    const failureDetail =
-      completionStatus === "failed"
-        ? String(execution.payload?.failureMessage ?? execution.payload?.errorMessage ?? execution.summary ?? "").trim() ||
-          null
-        : null;
-    const fullRecord = {
-      ...runningRecord,
-      status: completionStatus,
-      summary: execution.summary,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      pid: null,
-      pidStartTime: null,
-      launcherPid: null,
-      launcherPidStartTime: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      ...(failureDetail ? { errorMessage: failureDetail } : {}),
-      completedAt,
-      result: execution.payload,
-      rendered: execution.rendered
-    };
-    const patch = {
-      id: job.id,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      summary: execution.summary,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      ...(failureDetail ? { errorMessage: failureDetail } : {}),
-      pid: null,
-      pidStartTime: null,
-      launcherPid: null,
-      launcherPidStartTime: null,
-      completedAt
-    };
-    if (persistFinalJobIfNotCancelled(job.workspaceRoot, job.id, patch, fullRecord, { turnStatus: execution.turnStatus ?? null })) {
-      try {
-        appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
-      } catch (logError) {
-        process.stderr.write(
-          `[codex] Failed to append final output log: ${logError instanceof Error ? logError.message : String(logError)}\n`
-        );
-      }
-      return execution;
+  const markTurnCompleted = (info = {}) => {
+    const turnStatus = info?.turnStatus ?? null;
+    if (turnStatus === "interrupted") {
+      return false;
     }
-    return {
-      ...execution,
-      cancelled: true
-    };
+    let marked = false;
+    const turnCompletedAt = nowIso();
+    updateState(job.workspaceRoot, (state) => {
+      const index = state.jobs.findIndex((entry) => entry.id === job.id);
+      const existing = index === -1 ? null : state.jobs[index];
+      const storedJob = readStoredJobOrNull(job.workspaceRoot, job.id);
+      if (!existing || existing.status === "cancelled" || storedJob?.status === "cancelled") {
+        return;
+      }
+      const cancelRequestedAt = storedJob?.cancelRequestedAt ?? existing?.cancelRequestedAt ?? null;
+      if (cancelRequestedAt && turnStatus !== "completed") {
+        return;
+      }
+      marked = true;
+      const snapshot = info?.snapshot ?? null;
+      const snapshotSummary = snapshot?.summary ?? undefined;
+      const snapshotThreadMode = snapshot?.threadMode ?? undefined;
+      const pendingThreadMode = snapshotThreadMode ?? existing?.threadMode ?? storedJob?.threadMode ?? null;
+      const pendingThreadArchived = pendingThreadMode === "archive" ? "unknown" : undefined;
+      const pendingArchiveObservedAt = pendingThreadArchived ? turnCompletedAt : undefined;
+      const snapshotResumable = snapshot?.resumable;
+      const snapshotExitStatus = typeof snapshot?.exitStatus === "number" ? snapshot.exitStatus : undefined;
+      const snapshotErrorMessage =
+        snapshotExitStatus !== undefined && snapshotExitStatus !== 0
+          ? String(snapshot?.payload?.failureMessage ?? snapshot?.payload?.errorMessage ?? snapshot?.summary ?? "").trim() ||
+            null
+          : null;
+      if (index !== -1) {
+        state.jobs[index] = {
+          ...existing,
+          phase: "finalizing",
+          turnCompletedAt,
+          ...(snapshotSummary ? { summary: snapshotSummary } : {}),
+          ...(snapshotThreadMode ? { threadMode: snapshotThreadMode } : {}),
+          ...(pendingThreadArchived ? { threadArchived: pendingThreadArchived } : {}),
+          ...(pendingArchiveObservedAt ? { threadArchiveObservedAt: pendingArchiveObservedAt } : {}),
+          ...(typeof snapshotResumable === "boolean" ? { resumable: snapshotResumable } : {}),
+          updatedAt: turnCompletedAt
+        };
+      }
+      if (storedJob) {
+        writeJobFile(job.workspaceRoot, job.id, {
+          ...storedJob,
+          phase: "finalizing",
+          turnCompletedAt,
+          ...(snapshotSummary ? { summary: snapshotSummary } : {}),
+          ...(snapshotThreadMode ? { threadMode: snapshotThreadMode } : {}),
+          ...(pendingThreadArchived ? { threadArchived: pendingThreadArchived } : {}),
+          ...(pendingArchiveObservedAt ? { threadArchiveObservedAt: pendingArchiveObservedAt } : {}),
+          ...(typeof snapshotResumable === "boolean" ? { resumable: snapshotResumable } : {}),
+          ...(snapshotExitStatus !== undefined ? { finalizingExitStatus: snapshotExitStatus } : {}),
+          ...(snapshotErrorMessage ? { errorMessage: snapshotErrorMessage } : {}),
+          ...(snapshot?.payload
+            ? {
+                result: {
+                  ...snapshot.payload,
+                  ...(pendingThreadArchived ? { threadArchived: pendingThreadArchived } : {})
+                }
+              }
+            : {}),
+          ...(typeof snapshot?.rendered === "string" ? { rendered: snapshot.rendered } : {})
+        });
+      }
+    });
+    if (marked) {
+      options.onTurnCompleted?.();
+    }
+    return marked;
+  };
+
+  let execution;
+  try {
+    execution = await runner({ markTurnCompleted });
   } catch (error) {
     const cancelledBySignal = error?.name === "AbortError" || Boolean(options.signal?.aborted);
     const errorMessage = cancelledBySignal
@@ -415,11 +492,27 @@ export async function runTrackedJob(job, runner, options = {}) {
     const terminalStatus = cancelledBySignal ? "cancelled" : "failed";
     const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
     const completedAt = nowIso();
+    const errorThreadArchived =
+      error?.threadArchived === true || error?.threadArchived === false || error?.threadArchived === "unknown"
+        ? error.threadArchived
+        : undefined;
+    const errorArchiveObservedAt =
+      typeof error?.threadArchiveObservedAt === "string" && error.threadArchiveObservedAt
+        ? error.threadArchiveObservedAt
+        : undefined;
+    const errorThreadId =
+      typeof error?.threadId === "string" && error.threadId && !existing.threadId ? error.threadId : undefined;
+    // An observed thread is not a continuation target until this job has started a turn.
+    const rejectedBeforeTurn = errorThreadArchived !== undefined && !existing.turnId;
     const fullRecord = {
       ...existing,
       status: terminalStatus,
       phase: terminalStatus,
       errorMessage,
+      ...(errorThreadId ? { threadId: errorThreadId } : {}),
+      ...(rejectedBeforeTurn ? { resumable: false } : {}),
+      ...(errorThreadArchived !== undefined ? { threadArchived: errorThreadArchived } : {}),
+      ...(errorArchiveObservedAt ? { threadArchiveObservedAt: errorArchiveObservedAt } : {}),
       pid: null,
       pidStartTime: null,
       launcherPid: null,
@@ -432,6 +525,10 @@ export async function runTrackedJob(job, runner, options = {}) {
       id: job.id,
       status: terminalStatus,
       phase: terminalStatus,
+      ...(errorThreadId ? { threadId: errorThreadId } : {}),
+      ...(rejectedBeforeTurn ? { resumable: false } : {}),
+      ...(errorThreadArchived !== undefined ? { threadArchived: errorThreadArchived } : {}),
+      ...(errorArchiveObservedAt ? { threadArchiveObservedAt: errorArchiveObservedAt } : {}),
       pid: null,
       pidStartTime: null,
       launcherPid: null,
@@ -444,4 +541,99 @@ export async function runTrackedJob(job, runner, options = {}) {
     });
     throw error;
   }
+
+  const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
+  const completedAt = nowIso();
+  const failureDetail =
+    completionStatus === "failed"
+      ? String(execution.payload?.failureMessage ?? execution.payload?.errorMessage ?? execution.summary ?? "").trim() ||
+        null
+      : null;
+  const fullRecord = {
+    ...runningRecord,
+    status: completionStatus,
+    summary: execution.summary,
+    threadId: execution.threadId ?? null,
+    turnId: execution.turnId ?? null,
+    ...(execution.threadMode ? { threadMode: execution.threadMode } : {}),
+    ...(typeof execution.resumable === "boolean" ? { resumable: execution.resumable } : {}),
+    ...(execution.threadArchived === true || execution.threadArchived === false || execution.threadArchived === "unknown"
+      ? { threadArchived: execution.threadArchived }
+      : {}),
+    ...(execution.threadArchiveObservedAt ? { threadArchiveObservedAt: execution.threadArchiveObservedAt } : {}),
+    pid: null,
+    pidStartTime: null,
+    launcherPid: null,
+    launcherPidStartTime: null,
+    phase: completionStatus === "completed" ? "done" : "failed",
+    ...(failureDetail ? { errorMessage: failureDetail } : {}),
+    completedAt,
+    result: execution.payload,
+    rendered: execution.rendered
+  };
+  const patch = {
+    id: job.id,
+    status: completionStatus,
+    threadId: execution.threadId ?? null,
+    turnId: execution.turnId ?? null,
+    ...(execution.threadMode ? { threadMode: execution.threadMode } : {}),
+    ...(typeof execution.resumable === "boolean" ? { resumable: execution.resumable } : {}),
+    ...(execution.threadArchived === true || execution.threadArchived === false || execution.threadArchived === "unknown"
+      ? { threadArchived: execution.threadArchived }
+      : {}),
+    ...(execution.threadArchiveObservedAt ? { threadArchiveObservedAt: execution.threadArchiveObservedAt } : {}),
+    summary: execution.summary,
+    phase: completionStatus === "completed" ? "done" : "failed",
+    ...(failureDetail ? { errorMessage: failureDetail } : {}),
+    pid: null,
+    pidStartTime: null,
+    launcherPid: null,
+    launcherPidStartTime: null,
+    completedAt
+  };
+  const retryDelaysMs = [0, 25, 75];
+  let persisted = false;
+  let lastPersistError = null;
+  for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+    if (retryDelaysMs[attempt] > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+    try {
+      persisted = persistFinalJobIfNotCancelled(job.workspaceRoot, job.id, patch, fullRecord, {
+        turnStatus: execution.turnStatus ?? null
+      });
+      lastPersistError = null;
+      break;
+    } catch (persistError) {
+      lastPersistError = persistError;
+    }
+  }
+  if (lastPersistError) {
+    try {
+      // SessionEnd may have removed the job between persistence attempts.
+      withStateLock(job.workspaceRoot, () => {
+        const currentStored = readStoredJobOrNull(job.workspaceRoot, job.id);
+        if (currentStored && currentStored.status !== "cancelled") {
+          writeJobFile(job.workspaceRoot, job.id, fullRecord);
+        }
+      });
+    } catch {
+      // Preserve best-effort terminal snapshot without masking the original persistence error.
+    }
+    throw lastPersistError;
+  }
+  if (persisted) {
+    try {
+      appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
+    } catch (logError) {
+      process.stderr.write(
+        `[codex] Failed to append final output log: ${logError instanceof Error ? logError.message : String(logError)}\n`
+      );
+    }
+    return execution;
+  }
+  return {
+    ...execution,
+    cancelled: true
+  };
 }

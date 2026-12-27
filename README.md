@@ -160,9 +160,26 @@ Ask Codex to redesign the database connection to be more resilient.
 - if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
 - follow-up rescue requests can continue the latest Codex task in the repo
 
-#### Reasoning effort
+#### Reasoning effort and task threads
 
 Use `--effort` to request `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or `persistent`. Available levels depend on the selected model and Codex CLI.
+
+Set a default for all workspaces with `/codex:setup --thread-mode`. Override it for one task with `/codex:rescue --thread-mode`. Reviews, the Stop hook, and transcript transfer keep their existing behavior.
+
+| Mode | What happens after a task |
+| --- | --- |
+| `mark-read` (default) | When supported, marks an idle thread as read only if the finished turn is its latest turn and its first unread item. Preserves manual unread marks. |
+| `unread` | Leaves the native Codex read state unchanged. |
+| `archive` | Archives an idle thread. Resume it through the plugin with `--resume` or `--thread-id`. |
+| `ephemeral` | Creates a temporary Codex thread that cannot be resumed. Local job results and logs still exist. |
+
+```text
+/codex:setup --thread-mode mark-read
+/codex:rescue --effort max --thread-mode archive investigate this regression
+/codex:rescue --thread-mode ephemeral explain this stack trace
+```
+
+An explicit `--thread-mode ephemeral` conflicts with `--resume` and `--thread-id`. If the global default is `ephemeral`, resuming a saved thread uses `mark-read` unless you specify another persistent mode.
 
 ### `/codex:transfer`
 
@@ -199,7 +216,7 @@ Use it to:
 ### `/codex:result`
 
 Shows the final stored Codex output for a finished job.
-For persistent delegated tasks, use the displayed session ID to continue in Codex with `codex resume <session-id>`.
+For persistent tasks, follow the resume instructions in the result. For archived threads, use `/codex:rescue --thread-id <session-id>` to resume through the plugin.
 
 Examples:
 
@@ -291,7 +308,7 @@ Check out the Codex docs for more [configuration options](https://developers.ope
 
 ### Moving The Work Over To Codex
 
-To continue a persistent delegated task in Codex, run `codex resume <session-id>` with the ID from `/codex:result` or `/codex:status`. Stop-gate reviews use temporary threads and cannot be resumed.
+To continue a persistent delegated task in Codex, unarchive the thread first if needed. Then run `codex resume <session-id>` with the ID from `/codex:result` or `/codex:status`. Stop-gate reviews use temporary threads and cannot be resumed.
 
 ## FAQ
 

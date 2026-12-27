@@ -158,10 +158,13 @@ function main() {
   const config = getConfig(workspaceRoot);
 
   const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), input));
-  const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
+  const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
+  const runningJob = activeJobs.find((job) => !job.turnCompletedAt);
   const runningTaskNote = runningJob
     ? `Codex task ${runningJob.id} is still running. Check /codex:status and use /codex:cancel ${runningJob.id} if you want to stop it before ending the session.`
-    : null;
+    : activeJobs.length
+      ? `Codex task ${activeJobs[0].id} is finalizing. Check /codex:status for the result.`
+      : null;
 
   if (!config.stopReviewGate || input.stop_hook_active === true) {
     logNote(runningTaskNote);

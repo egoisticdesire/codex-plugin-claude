@@ -105,6 +105,12 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(rescue, /--resume\|--fresh/);
   assert.match(rescue, /--model <model\|spark>/);
   assert.match(rescue, /--effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra\|persistent>/);
+  for (const doc of [rescue, agent, runtimeSkill, readme]) {
+    assert.match(doc, /--thread-mode/);
+    assert.match(doc, /--thread-id/);
+  }
+  assert.match(rescue, /--thread-mode ephemeral.*skip the resume question/);
+  assert.match(rescue, /defaultThreadMode: "ephemeral".*forward `--fresh`/);
   assert.match(rescue, /task-resume-candidate --json/);
   assert.match(rescue, /AskUserQuestion/);
   assert.match(rescue, /Continue current Codex thread/);
@@ -214,7 +220,7 @@ test("setup command can offer Codex install and still points users to codex logi
   const setup = read("commands/setup.md");
   const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
 
-  assert.match(setup, /argument-hint:\s*'\[--enable-review-gate\|--disable-review-gate\]'/);
+  assert.match(setup, /argument-hint:\s*'\[--enable-review-gate\|--disable-review-gate\] \[--thread-mode <mark-read\|unread\|archive\|ephemeral>\]'/);
   assert.match(setup, /AskUserQuestion/);
   assert.match(setup, /npm install -g @openai\/codex/);
   assert.match(setup, /codex-companion\.mjs" setup --json \$ARGUMENTS/);

@@ -17,6 +17,7 @@ for (const key of Object.keys(process.env)) {
   }
 }
 process.env.CODEX_HOME = makeTempDir();
+process.env.CLAUDE_PLUGIN_DATA = makeTempDir();
 process.env.GIT_CONFIG_NOSYSTEM = "1";
 process.env.GIT_CONFIG_GLOBAL = path.join(makeTempDir(), "empty.gitconfig");
 fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, "");

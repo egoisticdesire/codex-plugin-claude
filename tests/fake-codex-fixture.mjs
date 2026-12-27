@@ -20,9 +20,25 @@ const readline = require("node:readline");
 
 	function loadState() {
 	  if (!fs.existsSync(STATE_PATH)) {
-	    return { nextThreadId: 1, nextTurnId: 1, appServerStarts: 0, threads: [], capabilities: null, lastInterrupt: null };
+	    return {
+	      nextThreadId: 1,
+	      nextTurnId: 1,
+	      appServerStarts: 0,
+	      threads: [],
+	      capabilities: null,
+	      lastInterrupt: null,
+	      readStateUpdates: [],
+	      archivedThreads: [],
+	      unarchivedThreads: [],
+	      readStateConflicts: {}
+	    };
 	  }
-	  return JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
+	  const parsed = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
+	  parsed.readStateUpdates = Array.isArray(parsed.readStateUpdates) ? parsed.readStateUpdates : [];
+	  parsed.archivedThreads = Array.isArray(parsed.archivedThreads) ? parsed.archivedThreads : [];
+	  parsed.unarchivedThreads = Array.isArray(parsed.unarchivedThreads) ? parsed.unarchivedThreads : [];
+	  parsed.readStateConflicts = parsed.readStateConflicts && typeof parsed.readStateConflicts === "object" ? parsed.readStateConflicts : {};
+	  return parsed;
 	}
 
 function saveState(state) {
@@ -40,8 +56,10 @@ function now() {
   return Math.floor(Date.now() / 1000);
 }
 
-function buildThread(thread) {
+function buildThread(thread, options = {}) {
   const isActiveResumeBehavior = BEHAVIOR === "resume-active-thread";
+  const includeTurns = Boolean(options.includeTurns);
+  const storedTurns = Array.isArray(thread.turns) ? thread.turns : [];
   return {
     id: thread.id,
     preview: thread.preview || "",
@@ -49,7 +67,7 @@ function buildThread(thread) {
     modelProvider: "openai",
     createdAt: thread.createdAt,
     updatedAt: thread.updatedAt,
-    status: isActiveResumeBehavior ? { type: "active", activeFlags: [] } : { type: "idle" },
+    status: isActiveResumeBehavior ? { type: "active", activeFlags: [] } : { type: thread.unloaded ? "notLoaded" : "idle" },
     path: null,
     cwd: thread.cwd,
     cliVersion: "fake-codex",
@@ -58,7 +76,7 @@ function buildThread(thread) {
     agentRole: null,
     gitInfo: null,
     name: thread.name || null,
-    turns: isActiveResumeBehavior ? [buildTurn("turn-active-1", "inProgress")] : []
+    turns: isActiveResumeBehavior ? [buildTurn("turn-active-1", "inProgress")] : includeTurns ? storedTurns : []
   };
 }
 
@@ -119,12 +137,16 @@ function send(message) {
 }
 
 function nextThread(state, cwd, ephemeral) {
+  const id = "thr_" + state.nextThreadId++;
+  const isEphemeral = Boolean(ephemeral);
   const thread = {
-    id: "thr_" + state.nextThreadId++,
+    id,
     cwd: cwd || process.cwd(),
     name: null,
     preview: "",
-    ephemeral: Boolean(ephemeral),
+    ephemeral: isEphemeral,
+    archived: false,
+    readState: isEphemeral ? null : { firstUnread: null, revision: "initial:" + id },
     createdAt: now(),
     updatedAt: now()
   };
@@ -162,6 +184,21 @@ function saveImportLedger(ledger) {
   fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2));
 }
 
+function setTurnStatus(threadId, turnId, status) {
+  const currentState = loadState();
+  const thread = ensureThread(currentState, threadId);
+  if (!Array.isArray(thread.turns)) {
+    thread.turns = [];
+  }
+  const existing = thread.turns.find((entry) => entry.id === turnId);
+  if (existing) {
+    existing.status = status;
+  } else {
+    thread.turns.push({ id: turnId, status });
+  }
+  saveState(currentState);
+}
+
 function emitTurnCompleted(threadId, turnId, item) {
   const items = Array.isArray(item) ? item : [item];
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
@@ -173,6 +210,7 @@ function emitTurnCompleted(threadId, turnId, item) {
       send({ method: "item/completed", params: { threadId, turnId, item: entry.completed } });
     }
   }
+  setTurnStatus(threadId, turnId, "completed");
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
 
@@ -321,7 +359,7 @@ rl.on("line", (line) => {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "fixture-model", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread, { includeTurns: true }), model: message.params.model || "fixture-model", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
         break;
       }
@@ -337,6 +375,11 @@ rl.on("line", (line) => {
 
       case "thread/list": {
         let threads = state.threads.slice();
+        if (message.params.archived === true) {
+          threads = threads.filter((thread) => Boolean(thread.archived));
+        } else {
+          threads = threads.filter((thread) => !thread.archived);
+        }
         if (message.params.cwd) {
           threads = threads.filter((thread) => thread.cwd === message.params.cwd);
         }
@@ -348,14 +391,149 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/read": {
+        const thread = ensureThread(state, message.params.threadId);
+        const reply = () =>
+          send({
+            id: message.id,
+            result: {
+              thread: buildThread(thread, { includeTurns: Boolean(message.params?.includeTurns) }),
+              readState: thread.ephemeral ? null : (thread.readState || { firstUnread: null, revision: "initial:" + thread.id })
+            }
+          });
+        if (BEHAVIOR === "slow-readstate") {
+          setTimeout(reply, 350);
+        } else {
+          reply();
+        }
+        break;
+      }
+
+      case "thread/readState/update": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          send({
+            id: message.id,
+            error: { code: -32600, message: "thread/readState/update requires experimentalApi capability" }
+          });
+          break;
+        }
+        if (BEHAVIOR === "readstate-unsupported") {
+          send({
+            id: message.id,
+            error: { code: -32601, message: "Unsupported method: thread/readState/update" }
+          });
+          break;
+        }
+        const thread = ensureThread(state, message.params.threadId);
+        if (thread.ephemeral || !thread.readState) {
+          send({ id: message.id, error: { code: -32600, message: "thread read state unavailable" } });
+          break;
+        }
+        if (
+          (BEHAVIOR === "readstate-conflict-once" || BEHAVIOR === "readstate-conflict-manual-unread") &&
+          !state.readStateConflicts[thread.id]
+        ) {
+          state.readStateConflicts[thread.id] = true;
+          thread.readState = {
+            ...(BEHAVIOR === "readstate-conflict-manual-unread"
+              ? { firstUnread: { type: "threadStart" } }
+              : thread.readState),
+            revision: thread.readState.revision + "-bumped"
+          };
+          saveState(state);
+          send({
+            id: message.id,
+            error: {
+              code: -32600,
+              message: "read state changed",
+              data: {
+                reason: "readStateConflict",
+                readState: thread.readState
+              }
+            }
+          });
+          break;
+        }
+        if (message.params.expectedRevision !== thread.readState.revision) {
+          send({
+            id: message.id,
+            error: {
+              code: -32600,
+              message: "read state changed",
+              data: {
+                reason: "readStateConflict",
+                readState: thread.readState
+              }
+            }
+          });
+          break;
+        }
+        const opType = message.params.operation && message.params.operation.type;
+        thread.readState = {
+          firstUnread: opType === "read" ? null : { type: "threadStart" },
+          revision: thread.readState.revision + "-" + opType
+        };
+        state.readStateUpdates.push({
+          threadId: thread.id,
+          operation: opType,
+          revision: thread.readState.revision
+        });
+        saveState(state);
+        send({ id: message.id, result: { readState: thread.readState } });
+        break;
+      }
+
+      case "thread/archive": {
+        const thread = ensureThread(state, message.params.threadId);
+        if (BEHAVIOR === "archive-fails") {
+          send({ id: message.id, error: { code: -32000, message: "Archive failed" } });
+          break;
+        }
+        thread.archived = true;
+        state.archivedThreads.push(thread.id);
+        saveState(state);
+        if (BEHAVIOR === "archive-disconnect") process.exit(0);
+        send({ id: message.id, result: {} });
+        break;
+      }
+
+      case "thread/unarchive": {
+        const thread = ensureThread(state, message.params.threadId);
+        if (BEHAVIOR === "unarchive-refused") {
+          send({ id: message.id, error: { code: -32000, message: "Unarchive refused" } });
+          break;
+        }
+        thread.archived = false;
+        thread.unloaded = true;
+        state.unarchivedThreads.push(thread.id);
+        saveState(state);
+        send({ id: message.id, result: { thread: buildThread(thread) } });
+        break;
+      }
+
       case "thread/resume": {
         if (requiresExperimental("persistExtendedHistory", message, state) || requiresExperimental("persistFullHistory", message, state)) {
           throw new Error("thread/resume.persistFullHistory requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
+        if (thread.archived) {
+          send({
+            id: message.id,
+            error: {
+              code: -32600,
+              message: "session " + thread.id + " is archived. Run \`codex unarchive " + thread.id + "\` to unarchive it first."
+            }
+          });
+          break;
+        }
+        if (BEHAVIOR === "resume-unloaded-fails" && thread.unloaded) {
+          send({ id: message.id, error: { code: -32000, message: "Resume failed before loading" } });
+          break;
+        }
+        thread.unloaded = false;
         thread.updatedAt = now();
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "fixture-model", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread, { includeTurns: true }), model: message.params.model || "fixture-model", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
         break;
       }
 
@@ -463,6 +641,14 @@ rl.on("line", (line) => {
           .join("\\n");
         const turnId = nextTurnId(state);
         thread.updatedAt = now();
+        thread.turns = Array.isArray(thread.turns) ? thread.turns : [];
+        thread.turns.push({ id: turnId, status: "inProgress" });
+        if (!thread.ephemeral) {
+          thread.readState = {
+            firstUnread: thread.readState?.firstUnread ?? { type: "turn", turnId },
+            revision: "rev-" + turnId
+          };
+        }
 	        state.lastTurnStart = {
 	          threadId: message.params.threadId,
 	          turnId,
@@ -510,6 +696,7 @@ rl.on("line", (line) => {
           });
           send({ method: "turn/started", params: { threadId: subThread.id, turn: buildTurn(subTurnId) } });
           setTimeout(() => {
+            setTurnStatus(subThread.id, subTurnId, "completed");
             send({ method: "turn/completed", params: { threadId: subThread.id, turn: buildTurn(subTurnId, "completed") } });
             setTimeout(() => {
               send({
@@ -541,6 +728,7 @@ rl.on("line", (line) => {
                   item: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" }
                 }
               });
+              setTurnStatus(thread.id, turnId, "completed");
               send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
             }, 60);
           }, 60);
@@ -618,6 +806,7 @@ rl.on("line", (line) => {
               }
             }
           });
+          setTurnStatus(subThread.id, subTurnId, "completed");
           send({ method: "turn/completed", params: { threadId: subThread.id, turn: buildTurn(subTurnId, "completed") } });
           send({
             method: "item/completed",
@@ -651,6 +840,7 @@ rl.on("line", (line) => {
             });
           }
           if (BEHAVIOR !== "with-subagent-no-main-turn-completed") {
+            setTurnStatus(thread.id, turnId, "completed");
             send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
           }
           break;
@@ -676,6 +866,7 @@ rl.on("line", (line) => {
 
 	        if (BEHAVIOR === "turn-error-failed") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          setTurnStatus(thread.id, turnId, "failed");
 	          send({
 	            method: "turn/completed",
 	            params: {
@@ -695,6 +886,7 @@ rl.on("line", (line) => {
 	                send({ method: "item/completed", params: { threadId: thread.id, turnId, item: entry.completed } });
 	              }
 	            }
+	            setTurnStatus(thread.id, turnId, "completed");
 	            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
 	          }, 5000);
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
@@ -716,6 +908,7 @@ rl.on("line", (line) => {
 	        if (pending) {
 	          clearTimeout(pending.timer);
 	          interruptibleTurns.delete(message.params.turnId);
+	          setTurnStatus(pending.threadId, message.params.turnId, "interrupted");
 	          send({
 	            method: "turn/completed",
 	            params: {
@@ -750,7 +943,9 @@ rl.on("line", (line) => {
 export function buildEnv(binDir) {
   const sep = process.platform === "win32" ? ";" : ":";
   const currentPath = getEnvPath(process.env);
-  return withEnvPath(`${binDir}${sep}${currentPath}`, process.env, {
+  const env = withEnvPath(`${binDir}${sep}${currentPath}`, process.env, {
     CODEX_COMPANION_BROKER_IDLE_MS: process.env.CODEX_COMPANION_BROKER_IDLE_MS ?? "10000"
   });
+  delete env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+  return env;
 }

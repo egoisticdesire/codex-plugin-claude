@@ -9,9 +9,23 @@ import process from "node:process";
 import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
-import { clearBrokerSessionIfMatchingLocked, removeBrokerSessionDir, unlinkIfExists } from "./lib/broker-lifecycle.mjs";
+import {
+  BROKER_PROTOCOL_VERSION,
+  clearBrokerSessionIfMatchingLocked,
+  removeBrokerSessionDir,
+  unlinkIfExists
+} from "./lib/broker-lifecycle.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
+const BROKER_FAST_RPC_METHODS = new Set([
+  "thread/read",
+  "thread/readState/update",
+  "thread/unarchive",
+  "turn/interrupt"
+]);
+const BROKER_FAST_RPC_TIMEOUT_MS = 5000;
+const BROKER_ARCHIVE_RPC_TIMEOUT_MS = 11000;
+const BROKER_CONTROL_RPC_TIMEOUT_MS = 30000;
 const DEFAULT_BROKER_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const ORPHAN_REQUEST_GRACE_MS = 30_000;
 const BROKER_IDLE_TIMEOUT_ENV = "CODEX_COMPANION_BROKER_IDLE_MS";
@@ -324,7 +338,11 @@ async function main() {
         send(socket, {
           id: message.id,
           result: {
-            userAgent: "codex-companion-broker"
+            userAgent: "codex-companion-broker",
+            brokerProtocolVersion: BROKER_PROTOCOL_VERSION,
+            capabilities: {
+              experimentalApi: true
+            }
           }
         });
         return;
@@ -366,12 +384,14 @@ async function main() {
 
       if (allowInterruptDuringActiveStream) {
         try {
-          const result = await appClient.request(message.method, message.params ?? {});
+          const result = await appClient.request(message.method, message.params ?? {}, {
+            timeoutMs: BROKER_FAST_RPC_TIMEOUT_MS
+          });
           send(socket, { id: message.id, result });
         } catch (error) {
           send(socket, {
             id: message.id,
-            error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
+            error: buildJsonRpcError(error.rpcCode ?? -32000, error.message, error.data?.data)
           });
         }
         return;
@@ -401,7 +421,16 @@ async function main() {
       }
 
       try {
-        const result = await appClient.request(message.method, message.params ?? {});
+        const requestOptions = isStreaming
+          ? {}
+          : {
+              timeoutMs: BROKER_FAST_RPC_METHODS.has(message.method)
+                ? BROKER_FAST_RPC_TIMEOUT_MS
+                : message.method === "thread/archive"
+                  ? BROKER_ARCHIVE_RPC_TIMEOUT_MS
+                  : BROKER_CONTROL_RPC_TIMEOUT_MS
+            };
+        const result = await appClient.request(message.method, message.params ?? {}, requestOptions);
         if (localStream) {
           const resolvedThreadId =
             (message.method === "review/start" ? result?.reviewThreadId : null) ??
@@ -448,7 +477,13 @@ async function main() {
       } catch (error) {
         send(socket, {
           id: message.id,
-          error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
+          error: buildJsonRpcError(
+            error.rpcCode ?? -32000,
+            error.message,
+            error.rpcCode == null && (message.method === "thread/archive" || message.method === "thread/unarchive")
+              ? { threadMutationUnconfirmed: true }
+              : error.data?.data
+          )
         });
         if (isStreaming && (activeStreamSocket === socket || activeStreamState === localStream)) {
           activeStreamSocket = null;

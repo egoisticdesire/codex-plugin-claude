@@ -3,7 +3,7 @@ import type {
   ClientInfo,
   InitializeCapabilities,
   InitializeParams,
-  InitializeResponse,
+  InitializeResponse as RawInitializeResponse,
   ServerNotification
 } from "../../.generated/app-server-types/index.js";
 import type {
@@ -18,15 +18,23 @@ import type {
   ReviewTarget,
   SandboxPolicy,
   Thread,
+  ThreadArchiveParams,
+  ThreadArchiveResponse,
   ThreadItem,
   ThreadListParams,
   ThreadListResponse,
+  ThreadReadParams,
+  ThreadReadResponse as RawThreadReadResponse,
+  ThreadReadState,
+  ThreadReadStateOperation,
   ThreadResumeParams as RawThreadResumeParams,
   ThreadResumeResponse,
   ThreadSetNameParams,
   ThreadSetNameResponse,
   ThreadStartParams as RawThreadStartParams,
   ThreadStartResponse,
+  ThreadUnarchiveParams,
+  ThreadUnarchiveResponse,
   Turn,
   TurnInterruptParams,
   TurnInterruptResponse,
@@ -39,7 +47,6 @@ export type {
   ClientInfo,
   InitializeCapabilities,
   InitializeParams,
-  InitializeResponse,
   ReviewTarget,
   SandboxPolicy,
   Thread,
@@ -51,8 +58,34 @@ export type {
   UserInput
 };
 
+export type InitializeResponse = RawInitializeResponse;
+
+export interface BrokerInitializeResponse {
+  userAgent: string;
+  brokerProtocolVersion?: number;
+  capabilities?: {
+    experimentalApi?: boolean;
+  };
+}
+
+export type AppServerInitializeResponse = InitializeResponse | BrokerInitializeResponse;
+
 export type ThreadStartParams = Omit<RawThreadStartParams, "persistExtendedHistory">;
 export type ThreadResumeParams = Omit<RawThreadResumeParams, "persistExtendedHistory">;
+
+export interface ThreadReadResponse extends RawThreadReadResponse {
+  readState?: ThreadReadState | null;
+}
+
+export interface ThreadReadStateUpdateParams {
+  threadId: string;
+  operation: ThreadReadStateOperation;
+  expectedRevision: string;
+}
+
+export interface ThreadReadStateUpdateResponse {
+  readState: ThreadReadState;
+}
 
 export interface CodexAppServerClientOptions {
   env?: NodeJS.ProcessEnv;
@@ -68,7 +101,7 @@ export interface CodexAppServerClientOptions {
 }
 
 export interface AppServerMethodMap {
-  initialize: { params: InitializeParams; result: InitializeResponse };
+  initialize: { params: InitializeParams; result: AppServerInitializeResponse };
   "externalAgentConfig/import": { params: ExternalAgentConfigImportParams; result: ExternalAgentConfigImportResponse };
   "account/read": { params: GetAccountParams; result: GetAccountResponse };
   "config/read": { params: ConfigReadParams; result: ConfigReadResponse };
@@ -76,6 +109,10 @@ export interface AppServerMethodMap {
   "thread/resume": { params: ThreadResumeParams; result: ThreadResumeResponse };
   "thread/name/set": { params: ThreadSetNameParams; result: ThreadSetNameResponse };
   "thread/list": { params: ThreadListParams; result: ThreadListResponse };
+  "thread/read": { params: ThreadReadParams; result: ThreadReadResponse };
+  "thread/readState/update": { params: ThreadReadStateUpdateParams; result: ThreadReadStateUpdateResponse };
+  "thread/archive": { params: ThreadArchiveParams; result: ThreadArchiveResponse };
+  "thread/unarchive": { params: ThreadUnarchiveParams; result: ThreadUnarchiveResponse };
   "review/start": { params: ReviewStartParams; result: ReviewStartResponse };
   "turn/start": { params: TurnStartParams; result: TurnStartResponse };
   "turn/interrupt": { params: TurnInterruptParams; result: TurnInterruptResponse };

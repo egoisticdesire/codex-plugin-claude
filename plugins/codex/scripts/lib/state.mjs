@@ -10,8 +10,10 @@ import { resolveWorkspaceRoot } from "./workspace.mjs";
 const STATE_VERSION = 1;
 const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
 const STATE_FILE_NAME = "state.json";
+const GLOBAL_CONFIG_FILE_NAME = "config.json";
 const JOBS_DIR_NAME = "jobs";
 const LOCK_FILE_NAME = ".state.lock";
+const GLOBAL_CONFIG_LOCK_NAME = ".config.lock";
 const MAX_JOBS = 50;
 const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
@@ -55,6 +57,13 @@ function defaultState() {
       stopReviewGate: false
     },
     jobs: []
+  };
+}
+
+function defaultGlobalConfig() {
+  return {
+    version: STATE_VERSION,
+    threadMode: "mark-read"
   };
 }
 
@@ -561,10 +570,8 @@ export function releaseLockFile(lockPath, token) {
   }
 }
 
-/** Runs a synchronous state mutation under a re-entrant cross-process lockfile. */
-function withStateLock(cwd, fn) {
-  ensureStateDir(cwd);
-  const lockPath = path.join(resolveStateDir(cwd), LOCK_FILE_NAME);
+/** Runs a synchronous mutation under a re-entrant cross-process lockfile. */
+function withLockFile(lockPath, fn) {
   const depth = activeStateLocks.get(lockPath) ?? 0;
   if (depth > 0) {
     activeStateLocks.set(lockPath, depth + 1);
@@ -600,6 +607,19 @@ function withStateLock(cwd, fn) {
   }
 }
 
+/** Runs a synchronous workspace state operation under a re-entrant cross-process lockfile. */
+export function withStateLock(cwd, fn) {
+  ensureStateDir(cwd);
+  return withLockFile(path.join(resolveStateDir(cwd), LOCK_FILE_NAME), fn);
+}
+
+/** Runs a synchronous global config mutation under a re-entrant cross-process lockfile. */
+function withGlobalConfigLock(fn, env = process.env) {
+  const stateRoot = resolveStateRoot(env);
+  ensurePrivateDir(stateRoot);
+  return withLockFile(path.join(stateRoot, GLOBAL_CONFIG_LOCK_NAME), fn);
+}
+
 /** Serializes JSON atomically to disk with private mode and Windows rename retries. */
 export function writeJsonAtomic(filePath, value, mode = PRIVATE_FILE_MODE) {
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
@@ -616,7 +636,29 @@ export function saveState(cwd, state) {
   return withStateLock(cwd, () => {
     const previousJobs = loadState(cwd).jobs;
     ensureStateDir(cwd);
-    const nextJobs = pruneJobs(state.jobs ?? []);
+    const retainedJobs = pruneJobs(state.jobs ?? []);
+    const retainedIds = new Set(retainedJobs.map((job) => job.id));
+    // Preserve only the shared thread state when another session's jobs are removed.
+    const droppedObservations = new Map();
+    for (const job of previousJobs) {
+      if (retainedIds.has(job.id) || !job.threadId || !job.threadArchiveObservedAt ||
+          ![true, false, "unknown"].includes(job.threadArchived)) {
+        continue;
+      }
+      const previous = droppedObservations.get(job.threadId);
+      if (!previous || previous.threadArchiveObservedAt < job.threadArchiveObservedAt) {
+        droppedObservations.set(job.threadId, {
+          threadArchived: job.threadArchived,
+          threadArchiveObservedAt: job.threadArchiveObservedAt
+        });
+      }
+    }
+    const nextJobs = retainedJobs.map((job) => {
+      const observation = droppedObservations.get(job.threadId);
+      return observation && observation.threadArchiveObservedAt > (job.threadArchiveObservedAt ?? "")
+        ? { ...job, ...observation }
+        : job;
+    });
     const nextState = {
       version: STATE_VERSION,
       config: {
@@ -628,7 +670,6 @@ export function saveState(cwd, state) {
 
     writeJsonAtomic(resolveStateFile(cwd), nextState);
 
-    const retainedIds = new Set(nextJobs.map((job) => job.id));
     const jobsDir = resolveJobsDir(cwd);
     for (const job of previousJobs) {
       if (retainedIds.has(job.id)) {
@@ -696,6 +737,60 @@ export function setConfig(cwd, key, value) {
 
 export function getConfig(cwd) {
   return loadState(cwd).config;
+}
+
+/** Resolves the shared global plugin config file path across all workspaces. */
+export function resolveGlobalConfigFile(env = process.env) {
+  return path.join(resolveStateRoot(env), GLOBAL_CONFIG_FILE_NAME);
+}
+
+/** Reads the shared global plugin config, falling back to defaults when missing or corrupt. */
+export function getGlobalConfig(env = process.env) {
+  assertSafeExistingDir(resolveStateRoot(env));
+  const configFile = resolveGlobalConfigFile(env);
+  const fileStats = assertSafeExistingFile(configFile);
+  if (!fileStats) {
+    return defaultGlobalConfig();
+  }
+
+  let raw;
+  try {
+    raw = fs.readFileSync(configFile, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return defaultGlobalConfig();
+    }
+    throw error;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return defaultGlobalConfig();
+    }
+    throw error;
+  }
+
+  return {
+    ...defaultGlobalConfig(),
+    ...(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {})
+  };
+}
+
+/** Atomically updates a single key in the shared global plugin config. */
+export function setGlobalConfig(key, value, env = process.env) {
+  return withGlobalConfigLock(() => {
+    const current = getGlobalConfig(env);
+    const nextConfig = {
+      ...current,
+      version: STATE_VERSION,
+      [key]: value
+    };
+    writeJsonAtomic(resolveGlobalConfigFile(env), nextConfig);
+    return nextConfig;
+  }, env);
 }
 
 export function writeJobFile(cwd, jobId, payload) {

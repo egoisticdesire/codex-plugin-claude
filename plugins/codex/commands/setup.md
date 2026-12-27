@@ -1,8 +1,10 @@
 ---
-description: Check whether the local Codex CLI is ready and optionally toggle the stop-time review gate
-argument-hint: '[--enable-review-gate|--disable-review-gate]'
+description: Check Codex readiness, set the default task thread mode, or toggle the stop-time review gate
+argument-hint: '[--enable-review-gate|--disable-review-gate] [--thread-mode <mark-read|unread|archive|ephemeral>]'
 allowed-tools: Bash(node:*), Bash(npm:*), AskUserQuestion
 ---
+
+The thread mode applies to all workspaces. The review gate applies only to the current workspace. Report the current thread mode even if the user only checks setup.
 
 Run:
 

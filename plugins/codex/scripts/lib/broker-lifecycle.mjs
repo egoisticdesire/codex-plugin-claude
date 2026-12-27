@@ -23,6 +23,7 @@ import {
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
 const SESSION_MARKER = ".codex-broker-session";
+export const BROKER_PROTOCOL_VERSION = 2;
 const BROKER_STATE_FILE = "broker.json";
 const BROKER_LOCK_FILE = ".broker.lock";
 const PRIVATE_DIR_MODE = 0o700;
@@ -353,7 +354,10 @@ export async function ensureBrokerSession(cwd, options = {}) {
         ? await probeBrokerEndpoint(existing.endpoint, 150).catch(() => "unreachable")
         : "unreachable";
       if (probeStatus === "ready") {
-        return existing;
+        if (existing.protocolVersion === BROKER_PROTOCOL_VERSION) {
+          return existing;
+        }
+        return null;
       }
       if (probeStatus === "permission-denied") {
         return null;
@@ -405,6 +409,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
 
     const pidStartTime = child.pid ? getProcessIdentity(child.pid, { platform: options.platform }) : null;
     const session = {
+      protocolVersion: BROKER_PROTOCOL_VERSION,
       endpoint,
       pidFile,
       logFile,

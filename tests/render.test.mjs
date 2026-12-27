@@ -6,6 +6,7 @@ import {
   renderJobStatusReport,
   renderNativeReviewResult,
   renderReviewResult,
+  renderSetupReport,
   renderStoredJobResult,
   renderTaskResult
 } from "../plugins/codex/scripts/lib/render.mjs";
@@ -242,4 +243,150 @@ test("renderStoredJobResult surfaces cancelled status and partial output instead
 test("successful tasks preserve trailing whitespace and existing line endings", () => {
   assert.equal(renderTaskResult({ rawOutput: "answer  \r\n\r\n" }), "answer  \r\n\r\n");
   assert.equal(renderTaskResult({ rawOutput: "answer  " }), "answer  \n");
+});
+
+test("renderSetupReport, renderStoredJobResult, and renderJobStatusReport reflect threadMode and archive outcome", () => {
+  const setupText = renderSetupReport({
+    ready: true,
+    node: { detail: "v24.0.0" },
+    npm: { detail: "11.0.0" },
+    codex: { detail: "codex-cli 0.177.3" },
+    auth: { detail: "Signed in" },
+    sessionRuntime: { label: "direct startup" },
+    reviewGateEnabled: false,
+    defaultThreadMode: "archive",
+    actionsTaken: ["Set the default thread mode to archive for all workspaces."],
+    nextSteps: []
+  });
+  assert.match(setupText, /- default thread mode: archive/);
+  assert.match(setupText, /Set the default thread mode to archive for all workspaces\./);
+
+  const ephemeralResult = renderStoredJobResult(
+    {
+      id: "task-eph-1",
+      status: "completed",
+      title: "Codex Task",
+      jobClass: "task",
+      resumable: false,
+      threadMode: "ephemeral",
+      threadId: "thr_eph_1"
+    },
+    {
+      status: "completed",
+      resumable: false,
+      threadMode: "ephemeral",
+      threadId: "thr_eph_1",
+      result: {
+        rawOutput: "Ephemeral answer.\n",
+        touchedFiles: ["src/a.js"]
+      }
+    }
+  );
+  assert.doesNotMatch(ephemeralResult, /Codex session ID:/);
+  assert.doesNotMatch(ephemeralResult, /Resume in Codex:|Resume with the plugin:/);
+  assert.match(ephemeralResult, /Touched files: src\/a\.js/);
+
+  const archivedResult = renderStoredJobResult(
+    {
+      id: "task-arch-1",
+      status: "completed",
+      title: "Codex Task",
+      jobClass: "task",
+      threadMode: "archive",
+      threadArchived: true,
+      threadId: "thr_arch_1"
+    },
+    {
+      status: "completed",
+      threadMode: "archive",
+      threadArchived: true,
+      threadId: "thr_arch_1",
+      result: {
+        rawOutput: "Archived answer.\n"
+      }
+    }
+  );
+  assert.match(archivedResult, /Codex session ID: thr_arch_1/);
+  assert.match(archivedResult, /Resume with the plugin: \/codex:rescue --thread-id thr_arch_1/);
+  assert.match(archivedResult, /Unarchive in Codex before running: codex resume thr_arch_1/);
+  assert.doesNotMatch(archivedResult, /Resume in Codex:/);
+
+  const unknownArchiveResult = renderStoredJobResult(
+    {
+      id: "task-arch-unknown",
+      status: "completed",
+      title: "Codex Task",
+      jobClass: "task",
+      threadMode: "archive",
+      threadArchived: "unknown",
+      threadId: "thr_arch_unknown"
+    },
+    {
+      status: "completed",
+      threadMode: "archive",
+      threadArchived: "unknown",
+      threadId: "thr_arch_unknown",
+      result: {
+        rawOutput: "Unknown archive outcome.\n"
+      }
+    }
+  );
+  assert.match(unknownArchiveResult, /Archive status: unknown/);
+  assert.match(unknownArchiveResult, /Resume with the plugin: \/codex:rescue --thread-id thr_arch_unknown/);
+  assert.match(unknownArchiveResult, /If archived in Codex, unarchive it before running: codex resume thr_arch_unknown/);
+
+  const failedArchiveResult = renderStoredJobResult(
+    {
+      id: "task-arch-fail-1",
+      status: "completed",
+      title: "Codex Task",
+      jobClass: "task",
+      threadMode: "archive",
+      threadArchived: false,
+      threadId: "thr_arch_fail_1"
+    },
+    {
+      status: "completed",
+      threadMode: "archive",
+      threadArchived: false,
+      threadId: "thr_arch_fail_1",
+      result: {
+        rawOutput: "Archive failed answer.\n"
+      }
+    }
+  );
+  assert.match(failedArchiveResult, /Codex session ID: thr_arch_fail_1/);
+  assert.match(failedArchiveResult, /Resume in Codex: codex resume thr_arch_fail_1/);
+  assert.doesNotMatch(failedArchiveResult, /Unarchive in Codex before running:/);
+
+  const pending = renderJobStatusReport({
+    id: "task-archiving",
+    status: "running",
+    phase: "finalizing",
+    turnCompletedAt: "2026-01-01T00:00:00Z",
+    threadId: "thr_pending",
+    threadMode: "archive",
+    threadArchived: "unknown"
+  });
+  const previous = renderStoredJobResult(
+    { id: "prior", jobClass: "task", status: "completed", threadId: "thr_pending", threadArchivePending: true, threadArchived: "unknown" },
+    { rendered: "Previous result." }
+  );
+  assert.match(previous, /Archive status: pending/);
+  assert.doesNotMatch(previous, /did not confirm|codex resume/);
+  assert.match(pending, /Archive status: pending/);
+  assert.doesNotMatch(pending, /did not confirm|codex:cancel/);
+
+  const ephemeralStatus = renderJobStatusReport({
+    id: "task-eph-2",
+    status: "completed",
+    kindLabel: "task",
+    title: "Codex Task",
+    jobClass: "task",
+    resumable: false,
+    threadMode: "ephemeral",
+    threadId: "thr_eph_2"
+  });
+  assert.doesNotMatch(ephemeralStatus, /Codex session ID:/);
+  assert.doesNotMatch(ephemeralStatus, /Resume in Codex:/);
 });
