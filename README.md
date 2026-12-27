@@ -19,27 +19,31 @@ Use Codex from Claude Code to review changes or delegate coding tasks. This fork
 ## Install
 
 Disable the official Codex plugin first. Both plugins register the same `/codex:*` commands.
-In Claude Code, add the marketplace from GitHub. For a local install, open Claude Code in the checkout root and use `/plugin marketplace add ./` instead.
 
-```bash
-/plugin marketplace add egoisticdesire/codex-plugin-claude
+### From your terminal
+
+Run this command from any directory to add the GitHub marketplace and install the plugin for your user account.
+
+```sh
+claude plugin install codex --marketplace egoisticdesire/codex-plugin-claude
 ```
 
-Install the plugin:
+### From a Claude Code session
 
-```bash
+If you prefer slash commands or your CLI doesn't support `--marketplace`, run these commands one at a time. For a local install, start Claude Code in the checkout root and replace the first command with `/plugin marketplace add ./`.
+
+```text
+/plugin marketplace add egoisticdesire/codex-plugin-claude
 /plugin install codex@codex-plugin-claude
 ```
 
-Reload plugins:
+### Start using the plugin
 
-```bash
-/reload-plugins
-```
+Open a new Claude Code session or run `/reload-plugins` in an existing session. If Codex is already installed and authenticated, you can use `/codex:review` or `/codex:rescue` right away.
 
-Then run:
+To check your setup, run this optional command in Claude Code.
 
-```bash
+```text
 /codex:setup
 ```
 
