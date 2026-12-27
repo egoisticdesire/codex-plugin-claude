@@ -192,7 +192,18 @@ export function reconcileStaleJobs(workspaceRoot) {
   return reconciledIds;
 }
 
-export const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
+export const REASONING_EFFORT_LEVELS = Object.freeze([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent"
+]);
+export const VALID_REASONING_EFFORTS = new Set(REASONING_EFFORT_LEVELS);
 export const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
 
 /** Resolves a requested model name, expanding supported aliases. */
@@ -218,7 +229,7 @@ export function normalizeReasoningEffort(effort) {
   }
   if (!VALID_REASONING_EFFORTS.has(normalized)) {
     throw new Error(
-      `Unsupported reasoning effort "${effort}". Use one of: none, minimal, low, medium, high, xhigh.`
+      `Unsupported reasoning effort "${effort}". Use one of: ${REASONING_EFFORT_LEVELS.join(", ")}.`
     );
   }
   return normalized;
