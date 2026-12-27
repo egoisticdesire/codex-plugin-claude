@@ -1,7 +1,7 @@
 {
-  "name": "openai-codex",
+  "name": "codex-plugin-claude",
   "owner": {
-    "name": "OpenAI"
+    "name": "egoisticdesire"
   },
   "metadata": {
     "description": "Codex plugins to use in Claude Code for delegation and code review.",
@@ -10,10 +10,10 @@
   "plugins": [
     {
       "name": "codex",
-      "description": "Use Codex from Claude Code to review code or delegate tasks.",
+      "description": "Unofficial fork of OpenAI’s Codex plugin for Claude Code. Review code and delegate tasks to Codex.",
       "version": "1.0.6",
       "author": {
-        "name": "OpenAI"
+        "name": "egoisticdesire"
       },
       "source": "./plugins/codex"
     }

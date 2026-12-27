@@ -1,11 +1,8 @@
-# Codex plugin for Claude Code
+# Codex plugin for Claude Code (`codex-plugin-claude`)
 
-Use Codex from inside Claude Code for code reviews or to delegate tasks to Codex.
+> Unofficial community fork of [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) (Apache-2.0).
 
-This plugin is for Claude Code users who want an easy way to start using Codex from the workflow
-they already have.
-
-<video src="./docs/plugin-demo.webm" controls muted playsinline autoplay></video>
+Use Codex from Claude Code to review changes or delegate coding tasks. This fork fixes bugs in the original plugin’s Git change detection, background task cancellation, and error reporting while preserving its commands, hooks, and session transfer.
 
 ## What You Get
 
@@ -21,16 +18,17 @@ they already have.
 
 ## Install
 
-Add the marketplace in Claude Code:
+Disable the official Codex plugin first. Both plugins register the same `/codex:*` commands.
+In Claude Code, add the marketplace from GitHub. For a local install, open Claude Code in the checkout root and use `/plugin marketplace add ./` instead.
 
 ```bash
-/plugin marketplace add openai/codex-plugin-cc
+/plugin marketplace add egoisticdesire/codex-plugin-claude
 ```
 
 Install the plugin:
 
 ```bash
-/plugin install codex@openai-codex
+/plugin install codex@codex-plugin-claude
 ```
 
 Reload plugins:
@@ -197,7 +195,7 @@ Use it to:
 ### `/codex:result`
 
 Shows the final stored Codex output for a finished job.
-When available, it also includes the Codex session ID so you can reopen that run directly in Codex with `codex resume <session-id>`.
+For persistent delegated tasks, use the displayed session ID to continue in Codex with `codex resume <session-id>`.
 
 Examples:
 
@@ -233,8 +231,7 @@ You can also use `/codex:setup` to manage the optional review gate.
 
 When the review gate is enabled, the plugin uses a `Stop` hook to run a targeted Codex review based on Claude's response. If that review finds issues, the stop is blocked so Claude can address them first.
 
-> [!WARNING]
-> The review gate can create a long-running Claude/Codex loop and may drain usage limits quickly. Only enable it when you plan to actively monitor the session.
+The gate skips a repeated Stop event when Claude Code sets `stop_hook_active`. Each review consumes Codex usage.
 
 ## Typical Flows
 
@@ -287,9 +284,7 @@ Check out the Codex docs for more [configuration options](https://developers.ope
 
 ### Moving The Work Over To Codex
 
-Delegated tasks and any [stop gate](#what-does-the-review-gate-do) run can also be directly resumed inside Codex by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
-
-This way you can review the Codex work or continue the work there.
+To continue a persistent delegated task in Codex, run `codex resume <session-id>` with the ID from `/codex:result` or `/codex:status`. Stop-gate reviews use temporary threads and cannot be resumed.
 
 ## FAQ
 

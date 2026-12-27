@@ -1,3 +1,4 @@
+// Modified from openai/codex-plugin-cc for codex-plugin-claude.
 import type {
   ClientInfo,
   InitializeCapabilities,
@@ -8,9 +9,14 @@ import type {
 import type {
   ExternalAgentConfigImportParams,
   ExternalAgentConfigImportResponse,
+  ConfigReadParams,
+  ConfigReadResponse,
+  GetAccountParams,
+  GetAccountResponse,
   ReviewStartParams,
   ReviewStartResponse,
   ReviewTarget,
+  SandboxPolicy,
   Thread,
   ThreadItem,
   ThreadListParams,
@@ -35,6 +41,7 @@ export type {
   InitializeParams,
   InitializeResponse,
   ReviewTarget,
+  SandboxPolicy,
   Thread,
   ThreadItem,
   ThreadListParams,
@@ -54,11 +61,17 @@ export interface CodexAppServerClientOptions {
   brokerEndpoint?: string;
   disableBroker?: boolean;
   reuseExistingBroker?: boolean;
+  allowDirectFallback?: boolean;
+  signal?: AbortSignal | null;
+  connectTimeoutMs?: number;
+  initializeTimeoutMs?: number;
 }
 
 export interface AppServerMethodMap {
   initialize: { params: InitializeParams; result: InitializeResponse };
   "externalAgentConfig/import": { params: ExternalAgentConfigImportParams; result: ExternalAgentConfigImportResponse };
+  "account/read": { params: GetAccountParams; result: GetAccountResponse };
+  "config/read": { params: ConfigReadParams; result: ConfigReadResponse };
   "thread/start": { params: ThreadStartParams; result: ThreadStartResponse };
   "thread/resume": { params: ThreadResumeParams; result: ThreadResumeResponse };
   "thread/name/set": { params: ThreadSetNameParams; result: ThreadSetNameResponse };

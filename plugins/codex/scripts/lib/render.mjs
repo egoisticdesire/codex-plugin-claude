@@ -1,3 +1,4 @@
+// Modified from openai/codex-plugin-cc for codex-plugin-claude.
 function severityRank(severity) {
   switch (severity) {
     case "critical":
@@ -21,7 +22,8 @@ function formatLineRange(finding) {
   return `:${finding.line_start}-${finding.line_end}`;
 }
 
-function validateReviewResultShape(data) {
+/** Validates that a parsed review object has the required structure. */
+export function validateReviewResultShape(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     return "Expected a top-level JSON object.";
   }
@@ -100,12 +102,13 @@ function escapeMarkdownCell(value) {
 }
 
 function formatCodexResumeCommand(job) {
-  if (!job?.threadId) {
+  if (!job?.threadId || job.resumable === false || job.jobClass === "review") {
     return null;
   }
   return `codex resume ${job.threadId}`;
 }
 
+/** Renders a section listing jobs with follow-up command hints. */
 function appendActiveJobsTable(lines, jobs) {
   lines.push("Active jobs:");
   lines.push("| Job | Kind | Status | Phase | Elapsed | Codex Session ID | Summary | Actions |");
@@ -121,6 +124,7 @@ function appendActiveJobsTable(lines, jobs) {
   }
 }
 
+/** Appends detailed job metadata and next-step commands. */
 function pushJobDetails(lines, job, options = {}) {
   lines.push(`- ${formatJobLine(job)}`);
   if (job.summary) {
@@ -285,9 +289,11 @@ export function renderReviewResult(parsedResult, meta) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+/** Renders native review stdout, failure details, stderr, and reasoning sections. */
 export function renderNativeReviewResult(result, meta) {
   const stdout = result.stdout.trim();
   const stderr = result.stderr.trim();
+  const detail = String(result.failureMessage ?? result.error?.message ?? "").trim();
   const lines = [
     `# Codex ${meta.reviewLabel}`,
     "",
@@ -295,12 +301,16 @@ export function renderNativeReviewResult(result, meta) {
     ""
   ];
 
-  if (stdout) {
+  if (result.status !== 0) {
+    const failureLine = detail ? `Codex review failed: ${detail}` : "Codex review failed.";
+    lines.push(failureLine);
+    if (stdout && stdout !== detail && stdout !== failureLine) {
+      lines.push("", "Partial output:", "", stdout);
+    }
+  } else if (stdout) {
     lines.push(stdout);
-  } else if (result.status === 0) {
-    lines.push("Codex review completed without any stdout output.");
   } else {
-    lines.push("Codex review failed.");
+    lines.push("Codex review completed without any stdout output.");
   }
 
   if (stderr) {
@@ -312,13 +322,33 @@ export function renderNativeReviewResult(result, meta) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+/** Renders a task result, surfacing a clear failure prefix and any partial output when non-zero status occurs. */
 export function renderTaskResult(parsedResult, meta) {
-  const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
-  if (rawOutput) {
-    return rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
+  const isFailed =
+    (typeof meta?.status === "number" && meta.status !== 0) ||
+    (typeof parsedResult?.status === "number" && parsedResult.status !== 0) ||
+    meta?.status === "failed" ||
+    parsedResult?.status === "failed";
+  const output = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
+  const detail = String(parsedResult?.failureMessage ?? parsedResult?.errorMessage ?? "").trim();
+
+  if (isFailed) {
+    const rawOutput = output.trimEnd();
+    const failureDetail = detail || rawOutput || "Codex did not return a final message.";
+    const failureLine = failureDetail.startsWith("Codex task failed:")
+      ? failureDetail
+      : `Codex task failed: ${failureDetail}`;
+    if (rawOutput && rawOutput !== failureDetail && rawOutput !== failureLine) {
+      return `${failureLine}\n\nPartial output:\n${rawOutput}\n`;
+    }
+    return `${failureLine}\n`;
   }
 
-  const message = String(parsedResult?.failureMessage ?? "").trim() || "Codex did not return a final message.";
+  if (output) {
+    return output.endsWith("\n") ? output : `${output}\n`;
+  }
+
+  const message = detail || "Codex did not return a final message.";
   return `${message}\n`;
 }
 
@@ -368,7 +398,7 @@ export function renderStatusReport(report) {
 
   if (report.needsReview) {
     lines.push("The stop-time review gate is enabled.");
-    lines.push("Ending the session will trigger a fresh Codex adversarial review and block if it finds issues.");
+    lines.push("Ending an eligible turn will trigger a fresh Codex stop-gate review and block if it finds issues.");
   }
 
   return `${lines.join("\n").trimEnd()}\n`;
@@ -387,35 +417,111 @@ export function renderJobStatusReport(job) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderStoredJobResult(job, storedJob) {
+/** Returns whether a stored job or its index entry supports resuming in Codex. */
+function isStoredJobResumable(job, storedJob) {
+  return (
+    job.resumable !== false &&
+    storedJob?.resumable !== false &&
+    job.jobClass !== "review" &&
+    storedJob?.jobClass !== "review"
+  );
+}
+
+/** Formats the trailing metadata block for stored task and review job results. */
+function appendStoredJobMetadata(output, job, storedJob) {
+  const normalized = output.endsWith("\n") ? output : `${output}\n`;
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
-  const resumeCommand = threadId ? `codex resume ${threadId}` : null;
-  if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
+  const isResumable = isStoredJobResumable(job, storedJob);
+  const touchedFiles = Array.isArray(storedJob?.result?.touchedFiles) ? storedJob.result.touchedFiles : [];
+  const footer = [];
+
+  if (threadId) {
+    footer.push(`Codex session ID: ${threadId}`);
+    if (isResumable) {
+      footer.push(`Resume in Codex: codex resume ${threadId}`);
     }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+  }
+  if (touchedFiles.length > 0) {
+    footer.push(`Touched files: ${touchedFiles.join(", ")}`);
   }
 
+  if (footer.length === 0) {
+    return normalized;
+  }
+  return `${normalized}\n${footer.join("\n")}\n`;
+}
+
+/** Renders stored task or review results with metadata and failure preservation. */
+export function renderStoredJobResult(job, storedJob) {
+  const threadId = storedJob?.threadId ?? job.threadId ?? null;
+  const isResumable = isStoredJobResumable(job, storedJob);
+  const resumeCommand = threadId ? `codex resume ${threadId}` : null;
+  const isCancelled = job.status === "cancelled" || storedJob?.status === "cancelled";
+  const isFailed = job.status === "failed" || storedJob?.status === "failed";
+  const isReviewJob = job.jobClass === "review" || storedJob?.jobClass === "review";
   const rawOutput =
     (typeof storedJob?.result?.rawOutput === "string" && storedJob.result.rawOutput) ||
     (typeof storedJob?.result?.codex?.stdout === "string" && storedJob.result.codex.stdout) ||
     "";
-  if (rawOutput) {
-    const output = rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
-    if (!threadId) {
-      return output;
+
+  if (isCancelled) {
+    const cancelReason =
+      String(job.errorMessage ?? storedJob?.errorMessage ?? "").trim() || "Cancelled by user.";
+    const lines = [
+      `# ${job.title ?? "Codex Result"}`,
+      "",
+      `Job: ${job.id}`,
+      "Status: cancelled",
+      "",
+      cancelReason
+    ];
+    const partialOutput = rawOutput.trimEnd();
+    if (partialOutput && partialOutput !== cancelReason) {
+      lines.push("", "Partial output:", partialOutput);
     }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return appendStoredJobMetadata(`${lines.join("\n")}\n`, job, storedJob);
+  }
+
+  if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
+    return appendStoredJobMetadata(storedJob.rendered, job, storedJob);
+  }
+
+  if (isFailed) {
+    if (isReviewJob && storedJob?.rendered) {
+      return appendStoredJobMetadata(storedJob.rendered, job, storedJob);
+    }
+    if (storedJob?.rendered && /^Codex task failed:/m.test(storedJob.rendered)) {
+      return appendStoredJobMetadata(storedJob.rendered, job, storedJob);
+    }
+    const bodyText = (rawOutput || storedJob?.rendered || "").trimEnd();
+    const failurePrefix = isReviewJob ? "Codex review failed" : "Codex task failed";
+    const failureDetail =
+      String(
+        job.errorMessage ??
+          storedJob?.errorMessage ??
+          storedJob?.result?.failureMessage ??
+          storedJob?.result?.errorMessage ??
+          ""
+      ).trim() ||
+      bodyText ||
+      `${failurePrefix}.`;
+    const failureLine =
+      failureDetail === `${failurePrefix}.` || failureDetail.startsWith(`${failurePrefix}:`)
+        ? failureDetail
+        : `${failurePrefix}: ${failureDetail}`;
+    const output =
+      bodyText && bodyText !== failureDetail && bodyText !== failureLine
+        ? `${failureLine}\n\nPartial output:\n${bodyText}\n`
+        : `${failureLine}\n`;
+    return appendStoredJobMetadata(output, job, storedJob);
+  }
+
+  if (rawOutput) {
+    return appendStoredJobMetadata(rawOutput, job, storedJob);
   }
 
   if (storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return appendStoredJobMetadata(storedJob.rendered, job, storedJob);
   }
 
   const lines = [
@@ -427,7 +533,14 @@ export function renderStoredJobResult(job, storedJob) {
 
   if (threadId) {
     lines.push(`Codex session ID: ${threadId}`);
-    lines.push(`Resume in Codex: ${resumeCommand}`);
+    if (isResumable) {
+      lines.push(`Resume in Codex: ${resumeCommand}`);
+    }
+  }
+
+  const touchedFiles = Array.isArray(storedJob?.result?.touchedFiles) ? storedJob.result.touchedFiles : [];
+  if (touchedFiles.length > 0) {
+    lines.push(`Touched files: ${touchedFiles.join(", ")}`);
   }
 
   if (job.summary) {
@@ -445,6 +558,7 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+/** Renders a human-readable job cancellation summary. */
 export function renderCancelReport(job) {
   const lines = [
     "# Codex Cancel",

@@ -1,5 +1,6 @@
+// Modified from openai/codex-plugin-cc for codex-plugin-claude.
 /**
- * @typedef {Error & { data?: unknown, rpcCode?: number }} ProtocolError
+ * @typedef {Error & { data?: unknown, rpcCode?: number, transport?: string, code?: string }} ProtocolError
  * @typedef {import("./app-server-protocol").AppServerMethod} AppServerMethod
  * @typedef {import("./app-server-protocol").AppServerNotification} AppServerNotification
  * @typedef {import("./app-server-protocol").AppServerNotificationHandler} AppServerNotificationHandler
@@ -13,14 +14,22 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
-import { terminateProcessTree } from "./process.mjs";
+import {
+  clearBrokerSessionIfMatchingLocked,
+  ensureBrokerSession,
+  loadBrokerSession
+} from "./broker-lifecycle.mjs";
+import { buildSpawnSpec, terminateProcessTree } from "./process.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../.claude-plugin/plugin.json", import.meta.url);
 const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"));
 
 export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
 export const BROKER_BUSY_RPC_CODE = -32001;
+const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
+const DEFAULT_INITIALIZE_TIMEOUT_MS = 10000;
+const BROKER_CLOSE_DESTROY_TIMEOUT_MS = 250;
+const SPAWNED_EXIT_CLOSE_FALLBACK_MS = 250;
 
 /** @type {ClientInfo} */
 const DEFAULT_CLIENT_INFO = {
@@ -54,6 +63,13 @@ function createProtocolError(message, data) {
   return error;
 }
 
+/** Creates an AbortError compatible with standard cancellation checks. */
+function createAbortError(message = "Operation aborted.") {
+  const error = /** @type {ProtocolError} */ (new Error(message));
+  error.name = "AbortError";
+  return error;
+}
+
 class AppServerClientBase {
   constructor(cwd, options = {}) {
     this.cwd = cwd;
@@ -61,7 +77,8 @@ class AppServerClientBase {
     this.pending = new Map();
     this.nextId = 1;
     this.stderr = "";
-    this.closed = false;
+    this.closing = false;
+    this.exitResolved = false;
     this.exitError = null;
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
@@ -81,24 +98,72 @@ class AppServerClientBase {
    * @template {AppServerMethod} M
    * @param {M} method
    * @param {import("./app-server-protocol").AppServerRequestParams<M>} params
+   * @param {{ timeoutMs?: number | null, signal?: AbortSignal | null }} [requestOptions]
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
-  request(method, params) {
-    if (this.closed) {
-      throw new Error("codex app-server client is closed.");
+  request(method, params, requestOptions = {}) {
+    if (this.closing || this.exitResolved) {
+      return Promise.reject(this.exitError ?? new Error("codex app-server client is closed."));
+    }
+    const signal = requestOptions?.signal ?? null;
+    if (signal?.aborted) {
+      return Promise.reject(createAbortError());
     }
 
     const id = this.nextId;
     this.nextId += 1;
+    const timeoutMs = requestOptions?.timeoutMs ?? null;
 
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      this.sendMessage({ id, method, params });
+      /** @type {ReturnType<typeof setTimeout> | null} */
+      let timer = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        this.pending.delete(id);
+        cleanup();
+        reject(createAbortError());
+      };
+      if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          this.pending.delete(id);
+          cleanup();
+          const timeoutError = createProtocolError(`codex app-server ${method} timed out after ${timeoutMs}ms.`);
+          timeoutError.code = "ETIMEDOUT";
+          reject(timeoutError);
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      this.pending.set(id, {
+        method,
+        resolve(value) {
+          cleanup();
+          resolve(value);
+        },
+        reject(error) {
+          cleanup();
+          reject(error);
+        }
+      });
+      try {
+        this.sendMessage({ id, method, params });
+      } catch (error) {
+        this.pending.delete(id);
+        cleanup();
+        reject(error);
+      }
     });
   }
 
   notify(method, params = {}) {
-    if (this.closed) {
+    if (this.closing || this.exitResolved) {
       return;
     }
     this.sendMessage({ method, params });
@@ -125,6 +190,11 @@ class AppServerClientBase {
       message = JSON.parse(line);
     } catch (error) {
       this.handleExit(createProtocolError(`Failed to parse codex app-server JSONL: ${error.message}`, { line }));
+      return;
+    }
+
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      this.handleExit(createProtocolError("Received non-object JSONL frame from codex app-server.", { line }));
       return;
     }
 
@@ -187,16 +257,32 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
-    this.proc = spawn("codex", ["app-server"], {
+    const signal = this.options.signal ?? null;
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    const env = this.options.env ?? process.env;
+    const spec = buildSpawnSpec("codex", ["app-server"], { cwd: this.cwd, env });
+    if (spec.missing) {
+      const error = /** @type {NodeJS.ErrnoException} */ (new Error("spawn codex ENOENT"));
+      error.code = "ENOENT";
+      throw error;
+    }
+    this.proc = spawn(spec.command, spec.args, {
       cwd: this.cwd,
-      env: this.options.env ?? process.env,
+      env,
       stdio: ["pipe", "pipe", "pipe"],
-      shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
+      shell: spec.shell,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
       windowsHide: true
     });
 
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
+
+    this.proc.stdin.on("error", (error) => {
+      this.handleExit(error);
+    });
 
     this.proc.stderr.on("data", (chunk) => {
       this.stderr += chunk;
@@ -206,15 +292,41 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleExit(error);
     });
 
-    this.proc.on("exit", (code, signal) => {
+    let exitObserved = false;
+    let exitedCode = null;
+    let exitedSignal = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let exitFallbackTimer = null;
+
+    const finalizeProcessExit = () => {
+      if (exitFallbackTimer) {
+        clearTimeout(exitFallbackTimer);
+        exitFallbackTimer = null;
+      }
       const stderr = this.stderr.trim();
       const detail =
-        code === 0
+        exitedCode === 0
           ? null
           : createProtocolError(
-              `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
+              `codex app-server exited unexpectedly (${exitedSignal ? `signal ${exitedSignal}` : `exit ${exitedCode}`}).${stderr ? `\n${stderr}` : ""}`
             );
       this.handleExit(detail);
+    };
+
+    this.proc.on("exit", (code, signal) => {
+      exitObserved = true;
+      exitedCode = code;
+      exitedSignal = signal;
+      exitFallbackTimer = setTimeout(finalizeProcessExit, SPAWNED_EXIT_CLOSE_FALLBACK_MS);
+      exitFallbackTimer.unref?.();
+    });
+
+    this.proc.on("close", (code, signal) => {
+      if (!exitObserved) {
+        exitedCode = code;
+        exitedSignal = signal;
+      }
+      finalizeProcessExit();
     });
 
     this.readline = readline.createInterface({ input: this.proc.stdout });
@@ -222,44 +334,63 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleLine(line);
     });
 
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
+    await this.request(
+      "initialize",
+      {
+        clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+        capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+      },
+      {
+        timeoutMs: this.options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS,
+        signal: this.options.signal ?? null
+      }
+    );
     this.notify("initialized", {});
   }
 
   async close() {
-    if (this.closed) {
+    if (this.closing) {
       await this.exitPromise;
       return;
     }
 
-    this.closed = true;
+    this.closing = true;
 
     if (this.readline) {
       this.readline.close();
     }
 
-    if (this.proc && !this.proc.killed) {
-      this.proc.stdin.end();
-      setTimeout(() => {
-        if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
-          // On Windows with shell: true, the direct child is cmd.exe.
-          // Use terminateProcessTree to kill the entire tree including
-          // the grandchild node process.
-          if (process.platform === "win32") {
-            try {
-              terminateProcessTree(this.proc.pid);
-            } catch {
-              // Best-effort cleanup inside an unref'd timer — swallow errors
-              // to avoid crashing the host process during shutdown.
+    if (!this.proc) {
+      this.handleExit(null);
+      return;
+    }
+
+    if (!this.proc.killed) {
+      try {
+        this.proc.stdin.end();
+      } catch {
+        // Ignore already-ended stdin during shutdown.
+      }
+      if (this.proc.exitCode === null) {
+        setTimeout(() => {
+          if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
+            // On Windows, kill the entire child tree including any .cmd shim wrapper.
+            if (process.platform === "win32") {
+              try {
+                terminateProcessTree(this.proc.pid);
+              } catch {
+                // Best-effort cleanup inside an unref'd timer.
+              }
+            } else {
+              try {
+                this.proc.kill("SIGTERM");
+              } catch {
+                // Ignore already-exited process.
+              }
             }
-          } else {
-            this.proc.kill("SIGTERM");
           }
-        }
-      }, 50).unref?.();
+        }, 50).unref?.();
+      }
     }
 
     await this.exitPromise;
@@ -283,43 +414,120 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
+    const signal = this.options.signal ?? null;
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    const target = parseBrokerEndpoint(this.endpoint);
+    const connectTimeoutMs = this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+
     await new Promise((resolve, reject) => {
-      const target = parseBrokerEndpoint(this.endpoint);
+      let settled = false;
+      /** @type {ReturnType<typeof setTimeout> | null} */
+      let connectTimer = null;
+      const cleanup = () => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const finishResolve = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(undefined);
+      };
+      const finishReject = (error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      const onAbort = () => {
+        const abortError = createAbortError();
+        finishReject(abortError);
+        this.socket?.destroy();
+      };
+
       this.socket = net.createConnection({ path: target.path });
       this.socket.setEncoding("utf8");
-      this.socket.on("connect", resolve);
+
+      if (typeof connectTimeoutMs === "number" && Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0) {
+        connectTimer = setTimeout(() => {
+          const timeoutError = createProtocolError(`Timed out connecting to Codex broker after ${connectTimeoutMs}ms.`);
+          timeoutError.code = "ETIMEDOUT";
+          finishReject(timeoutError);
+          this.socket?.destroy(timeoutError);
+        }, connectTimeoutMs);
+        connectTimer.unref?.();
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      this.socket.on("connect", finishResolve);
       this.socket.on("data", (chunk) => {
         this.handleChunk(chunk);
       });
       this.socket.on("error", (error) => {
-        if (!this.exitResolved) {
-          reject(error);
-        }
+        finishReject(error);
         this.handleExit(error);
       });
       this.socket.on("close", () => {
+        if (!settled) {
+          finishReject(this.exitError ?? new Error("codex app-server broker connection closed before connecting."));
+        }
         this.handleExit(this.exitError);
       });
     });
 
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
+    await this.request(
+      "initialize",
+      {
+        clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+        capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+      },
+      {
+        timeoutMs: this.options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS,
+        signal
+      }
+    );
     this.notify("initialized", {});
   }
 
   async close() {
-    if (this.closed) {
+    if (this.closing) {
       await this.exitPromise;
       return;
     }
 
-    this.closed = true;
-    if (this.socket) {
-      this.socket.end();
+    this.closing = true;
+    if (!this.socket) {
+      this.handleExit(null);
+      return;
     }
-    await this.exitPromise;
+
+    if (!this.socket.destroyed) {
+      try {
+        this.socket.end();
+      } catch {
+        this.socket.destroy();
+      }
+    }
+    const destroyTimer = setTimeout(() => {
+      if (!this.exitResolved && this.socket && !this.socket.destroyed) {
+        this.socket.destroy();
+      }
+    }, BROKER_CLOSE_DESTROY_TIMEOUT_MS);
+    destroyTimer.unref?.();
+    try {
+      await this.exitPromise;
+    } finally {
+      clearTimeout(destroyTimer);
+    }
   }
 
   sendMessage(message) {
@@ -334,21 +542,62 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
     let brokerEndpoint = null;
+    let loadedFromSession = false;
+    const pinnedEnvEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
     if (!options.disableBroker) {
-      brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
+      brokerEndpoint = pinnedEnvEndpoint;
       if (!brokerEndpoint && options.reuseExistingBroker) {
         brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
+        loadedFromSession = Boolean(brokerEndpoint);
       }
       if (!brokerEndpoint && !options.reuseExistingBroker) {
         const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
         brokerEndpoint = brokerSession?.endpoint ?? null;
       }
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+    }
+    if (!options.disableBroker && !brokerEndpoint && options.allowDirectFallback === false) {
+      const error = /** @type {ProtocolError} */ (new Error("No active app-server broker session found."));
+      error.transport = "broker";
+      error.code = "ENOENT";
+      throw error;
     }
     const client = brokerEndpoint
       ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
       : new SpawnedCodexAppServerClient(cwd, options);
-    await client.initialize();
-    return client;
+    try {
+      await client.initialize();
+      return client;
+    } catch (error) {
+      await client.close().catch(() => {});
+      if (client.transport === "broker") {
+        const taggedError = /** @type {ProtocolError} */ (error);
+        taggedError.transport = "broker";
+        const code = taggedError?.code;
+        const isStaleSocketError =
+          code === "ENOENT" || code === "ECONNREFUSED" || code === "EPIPE" || code === "ECONNRESET";
+        const isPermissionError = code === "EPERM" || code === "EACCES";
+        if (isStaleSocketError && (loadedFromSession || !pinnedEnvEndpoint)) {
+          await clearBrokerSessionIfMatchingLocked(cwd, brokerEndpoint).catch(() => {});
+        }
+        if (options.allowDirectFallback !== false && (isPermissionError || isStaleSocketError)) {
+          const directClient = new SpawnedCodexAppServerClient(cwd, options);
+          try {
+            await directClient.initialize();
+            return directClient;
+          } catch (directError) {
+            await directClient.close().catch(() => {});
+            throw directError;
+          }
+        }
+      }
+      throw error;
+    }
   }
 }

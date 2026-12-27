@@ -1,7 +1,9 @@
+// Modified from openai/codex-plugin-cc for codex-plugin-claude.
 import fs from "node:fs";
 import process from "node:process";
 
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
+import { getProcessIdentity } from "./process.mjs";
+import { readJobFile, resolveJobFile, resolveJobLogFile, updateState, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -33,33 +35,43 @@ function normalizeProgressEvent(value) {
   };
 }
 
+// SessionEnd can remove the log while a worker is still unwinding.
+function appendExistingLog(logFile, text) {
+  try {
+    fs.appendFileSync(logFile, text, { flag: fs.constants.O_WRONLY | fs.constants.O_APPEND });
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+}
+
 export function appendLogLine(logFile, message) {
   const normalized = String(message ?? "").trim();
   if (!logFile || !normalized) {
     return;
   }
-  fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, "utf8");
+  appendExistingLog(logFile, `[${nowIso()}] ${normalized}\n`, "utf8");
 }
 
 export function appendLogBlock(logFile, title, body) {
   if (!logFile || !body) {
     return;
   }
-  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`, "utf8");
+  appendExistingLog(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`, "utf8");
 }
 
 export function createJobLogFile(workspaceRoot, jobId, title) {
   const logFile = resolveJobLogFile(workspaceRoot, jobId);
-  fs.writeFileSync(logFile, "", "utf8");
+  fs.writeFileSync(logFile, "", { encoding: "utf8", mode: 0o600 });
   if (title) {
     appendLogLine(logFile, `Starting ${title}.`);
   }
   return logFile;
 }
 
+/** Creates a job metadata record stamped with the resolved session identifier. */
 export function createJobRecord(base, options = {}) {
   const env = options.env ?? process.env;
-  const sessionId = env[options.sessionIdEnv ?? SESSION_ID_ENV];
+  const sessionId = options.sessionId ?? env[options.sessionIdEnv ?? SESSION_ID_ENV];
   return {
     ...base,
     createdAt: nowIso(),
@@ -99,17 +111,28 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
+    updateState(workspaceRoot, (state) => {
+      const timestamp = nowIso();
+      const index = state.jobs.findIndex((entry) => entry.id === jobId);
+      if (index === -1) return;
+      const existing = state.jobs[index];
+      const storedJob = readStoredJobOrNull(workspaceRoot, jobId);
+      if (existing?.status === "cancelled" || storedJob?.status === "cancelled") {
+        return;
+      }
 
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (!fs.existsSync(jobFile)) {
-      return;
-    }
+      if (storedJob) {
+        writeJobFile(workspaceRoot, jobId, {
+          ...storedJob,
+          ...patch
+        });
+      }
 
-    const storedJob = readJobFile(jobFile);
-    writeJobFile(workspaceRoot, jobId, {
-      ...storedJob,
-      ...patch
+      state.jobs[index] = {
+        ...existing,
+        ...patch,
+        updatedAt: timestamp
+      };
     });
   };
 }
@@ -125,9 +148,17 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
     if (stderr && stderrMessage) {
       process.stderr.write(`[codex] ${stderrMessage}\n`);
     }
-    appendLogLine(logFile, event.message);
-    appendLogBlock(logFile, event.logTitle, event.logBody);
-    onEvent?.(event);
+    try {
+      appendLogLine(logFile, event.message);
+      appendLogBlock(logFile, event.logTitle, event.logBody);
+    } catch (error) {
+      process.stderr.write(`[codex] Failed to append job log: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+    try {
+      onEvent?.(event);
+    } catch (error) {
+      process.stderr.write(`[codex] Progress observer failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
   };
 }
 
@@ -139,65 +170,277 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
   return readJobFile(jobFile);
 }
 
+/** Persists terminal job status unless already cancelled, converting requested interrupts cleanly. */
+function persistFinalJobIfNotCancelled(workspaceRoot, jobId, patch, fullRecord, options = {}) {
+  let cancelled = false;
+  updateState(workspaceRoot, (state) => {
+    const timestamp = nowIso();
+    const index = state.jobs.findIndex((entry) => entry.id === jobId);
+    if (index === -1) {
+      cancelled = true;
+      return;
+    }
+    const existing = state.jobs[index];
+    if (existing?.status === "cancelled") {
+      cancelled = true;
+      return;
+    }
+    const storedJob = readStoredJobOrNull(workspaceRoot, jobId);
+    if (storedJob?.status === "cancelled") {
+      cancelled = true;
+      return;
+    }
+
+    const cancelRequestedAt = storedJob?.cancelRequestedAt ?? existing?.cancelRequestedAt ?? null;
+    const isInterruptedOrFailed = fullRecord.status !== "completed" || options.turnStatus === "interrupted";
+    const resolvedFullRecord =
+      cancelRequestedAt && isInterruptedOrFailed
+        ? {
+            ...fullRecord,
+            status: "cancelled",
+            phase: "cancelled",
+            summary: "Cancelled by user.",
+            pid: null,
+            pidStartTime: null,
+            launcherPid: null,
+            launcherPidStartTime: null,
+            errorMessage: "Cancelled by user.",
+            rendered: null,
+            cancelledAt: fullRecord.completedAt ?? timestamp
+          }
+        : fullRecord;
+    const resolvedPatch =
+      cancelRequestedAt && isInterruptedOrFailed
+        ? {
+            ...patch,
+            status: "cancelled",
+            phase: "cancelled",
+            summary: "Cancelled by user.",
+            pid: null,
+            pidStartTime: null,
+            launcherPid: null,
+            launcherPidStartTime: null,
+            errorMessage: "Cancelled by user.",
+            cancelledAt: patch.completedAt ?? timestamp
+          }
+        : patch;
+
+    if (cancelRequestedAt && isInterruptedOrFailed) {
+      cancelled = true;
+    }
+
+    writeJobFile(workspaceRoot, jobId, resolvedFullRecord);
+    state.jobs[index] = {
+      ...existing,
+      ...resolvedPatch,
+      updatedAt: timestamp
+    };
+  });
+  return !cancelled;
+}
+
+/** Omits bulky request payloads from state.json index entries while preserving full job files. */
+export function stripIndexRequestPayload(record) {
+  if (!record || typeof record !== "object") {
+    return record;
+  }
+  const { request: _request, ...indexRecord } = record;
+  return indexRecord;
+}
+
 export async function runTrackedJob(job, runner, options = {}) {
+  const isInProcess = options.executionOwner === "in-process";
+  const rawProcessIdentity = getProcessIdentity(process.pid);
+  const ownerPidStartTime = typeof rawProcessIdentity === "string" && rawProcessIdentity ? rawProcessIdentity : null;
+  const workerPidStartTime = !isInProcess && ownerPidStartTime ? ownerPidStartTime : null;
   const runningRecord = {
     ...job,
     status: "running",
     startedAt: nowIso(),
     phase: "starting",
-    pid: process.pid,
+    ownerPid: process.pid,
+    ...(ownerPidStartTime ? { ownerPidStartTime } : {}),
+    pid: isInProcess ? null : process.pid,
+    ...(workerPidStartTime ? { pidStartTime: workerPidStartTime } : {}),
+    launcherPid: null,
+    launcherPidStartTime: null,
+    executionMode: isInProcess ? "in-process" : "worker",
     logFile: options.logFile ?? job.logFile ?? null
   };
-  writeJobFile(job.workspaceRoot, job.id, runningRecord);
-  upsertJob(job.workspaceRoot, runningRecord);
+  const runningIndexRecord = stripIndexRequestPayload(runningRecord);
+
+  let preCancelledRecord = null;
+  let abortedBeforeStart = false;
+  updateState(job.workspaceRoot, (state) => {
+    const timestamp = nowIso();
+    const index = state.jobs.findIndex((entry) => entry.id === job.id);
+    const existing = index === -1 ? null : state.jobs[index];
+    const storedJob = readStoredJobOrNull(job.workspaceRoot, job.id);
+    if (existing?.status === "cancelled" || storedJob?.status === "cancelled") {
+      preCancelledRecord = storedJob ?? existing;
+      return;
+    }
+
+    // A detached worker may have read the request just before SessionEnd removed it.
+    if (options.requireQueued && (existing?.status !== "queued" || storedJob?.status !== "queued")) {
+      abortedBeforeStart = true;
+      return;
+    }
+
+    if (existing?.cancelRequestedAt || storedJob?.cancelRequestedAt || options.signal?.aborted) {
+      abortedBeforeStart = true;
+      if (existing || storedJob) {
+        const base = storedJob ?? existing;
+        const cancelledRecord = {
+          ...base,
+          status: "cancelled",
+          phase: "cancelled",
+          pid: null,
+          pidStartTime: null,
+          launcherPid: null,
+          launcherPidStartTime: null,
+          errorMessage: "Cancelled by user.",
+          completedAt: timestamp,
+          cancelledAt: timestamp
+        };
+        writeJobFile(job.workspaceRoot, job.id, cancelledRecord);
+        if (index !== -1) {
+          state.jobs[index] = {
+            ...existing,
+            status: "cancelled",
+            phase: "cancelled",
+            pid: null,
+            pidStartTime: null,
+            launcherPid: null,
+            launcherPidStartTime: null,
+            errorMessage: "Cancelled by user.",
+            completedAt: timestamp,
+            cancelledAt: timestamp,
+            updatedAt: timestamp
+          };
+        }
+      }
+      return;
+    }
+
+    writeJobFile(job.workspaceRoot, job.id, runningRecord);
+    if (index === -1) {
+      state.jobs.unshift({
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        ...runningIndexRecord
+      });
+      return;
+    }
+
+    state.jobs[index] = {
+      ...existing,
+      ...runningIndexRecord,
+      updatedAt: timestamp
+    };
+  });
+
+  if (preCancelledRecord || abortedBeforeStart || options.signal?.aborted) {
+    return {
+      exitStatus: 1,
+      threadId: preCancelledRecord?.threadId ?? null,
+      turnId: preCancelledRecord?.turnId ?? null,
+      payload: preCancelledRecord?.result ?? {},
+      rendered: preCancelledRecord?.rendered ?? "",
+      summary: "Cancelled by user.",
+      cancelled: true
+    };
+  }
 
   try {
     const execution = await runner();
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
+    const failureDetail =
+      completionStatus === "failed"
+        ? String(execution.payload?.failureMessage ?? execution.payload?.errorMessage ?? execution.summary ?? "").trim() ||
+          null
+        : null;
+    const fullRecord = {
       ...runningRecord,
       status: completionStatus,
+      summary: execution.summary,
       threadId: execution.threadId ?? null,
       turnId: execution.turnId ?? null,
       pid: null,
+      pidStartTime: null,
+      launcherPid: null,
+      launcherPidStartTime: null,
       phase: completionStatus === "completed" ? "done" : "failed",
+      ...(failureDetail ? { errorMessage: failureDetail } : {}),
       completedAt,
       result: execution.payload,
       rendered: execution.rendered
-    });
-    upsertJob(job.workspaceRoot, {
+    };
+    const patch = {
       id: job.id,
       status: completionStatus,
       threadId: execution.threadId ?? null,
       turnId: execution.turnId ?? null,
       summary: execution.summary,
       phase: completionStatus === "completed" ? "done" : "failed",
+      ...(failureDetail ? { errorMessage: failureDetail } : {}),
       pid: null,
+      pidStartTime: null,
+      launcherPid: null,
+      launcherPidStartTime: null,
       completedAt
-    });
-    appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
-    return execution;
+    };
+    if (persistFinalJobIfNotCancelled(job.workspaceRoot, job.id, patch, fullRecord, { turnStatus: execution.turnStatus ?? null })) {
+      try {
+        appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
+      } catch (logError) {
+        process.stderr.write(
+          `[codex] Failed to append final output log: ${logError instanceof Error ? logError.message : String(logError)}\n`
+        );
+      }
+      return execution;
+    }
+    return {
+      ...execution,
+      cancelled: true
+    };
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
+    const cancelledBySignal = error?.name === "AbortError" || Boolean(options.signal?.aborted);
+    const errorMessage = cancelledBySignal
+      ? "Cancelled by user."
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    const terminalStatus = cancelledBySignal ? "cancelled" : "failed";
     const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
+    const fullRecord = {
       ...existing,
-      status: "failed",
-      phase: "failed",
+      status: terminalStatus,
+      phase: terminalStatus,
       errorMessage,
       pid: null,
+      pidStartTime: null,
+      launcherPid: null,
+      launcherPidStartTime: null,
       completedAt,
+      ...(cancelledBySignal ? { cancelledAt: completedAt } : {}),
       logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
-    });
-    upsertJob(job.workspaceRoot, {
+    };
+    const patch = {
       id: job.id,
-      status: "failed",
-      phase: "failed",
+      status: terminalStatus,
+      phase: terminalStatus,
       pid: null,
+      pidStartTime: null,
+      launcherPid: null,
+      launcherPidStartTime: null,
       errorMessage,
       completedAt
+    };
+    persistFinalJobIfNotCancelled(job.workspaceRoot, job.id, patch, fullRecord, {
+      turnStatus: cancelledBySignal ? "interrupted" : null
     });
     throw error;
   }

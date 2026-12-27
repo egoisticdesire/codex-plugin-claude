@@ -1,14 +1,34 @@
+// Modified from openai/codex-plugin-cc for codex-plugin-claude.
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { canConnectLocalSockets, initGitRepo, makeTempDir, run, withEnvPath } from "./helpers.mjs";
+import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
+import {
+  clearBrokerSession,
+  createBrokerSessionDir,
+  ensureBrokerSession,
+  loadBrokerSession,
+  saveBrokerSession,
+  sendBrokerShutdown,
+  spawnBrokerProcess,
+  teardownBrokerSession,
+  waitForBrokerEndpoint,
+  withBrokerLock
+} from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { interruptAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
+import { cancelJob, getResult, isTrackedProcessStillSame, reconcileStaleJobs } from "../plugins/codex/scripts/lib/companion-service.mjs";
+import { readStoredJob, resolveCancelableJob, resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
+import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
+import { listJobs, resolveStateDir, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { createJobProgressUpdater, createJobLogFile, appendLogLine, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
@@ -33,7 +53,7 @@ test("setup reports ready when fake codex is installed and authenticated", () =>
   installFakeCodex(binDir);
 
   const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
+    cwd: makeTempDir(),
     env: buildEnv(binDir)
   });
 
@@ -47,14 +67,15 @@ test("setup reports ready when fake codex is installed and authenticated", () =>
 test("setup is ready without npm when Codex is already installed and authenticated", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir);
-  fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+  if (process.platform === "win32") {
+    fs.writeFileSync(path.join(binDir, "node.cmd"), `@echo off\r\n"${process.execPath}" %*\r\n`, "utf8");
+  } else {
+    fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+  }
 
-  const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
-    env: {
-      ...process.env,
-      PATH: binDir
-    }
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], {
+    cwd: makeTempDir(),
+    env: withEnvPath(binDir)
   });
 
   assert.equal(result.status, 0, result.stderr);
@@ -70,7 +91,7 @@ test("setup trusts app-server API key auth even when login status alone would fa
   installFakeCodex(binDir, "api-key-account-only");
 
   const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
+    cwd: makeTempDir(),
     env: buildEnv(binDir)
   });
 
@@ -88,7 +109,7 @@ test("setup is ready when the active provider does not require OpenAI login", ()
   installFakeCodex(binDir, "provider-no-auth");
 
   const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
+    cwd: makeTempDir(),
     env: buildEnv(binDir)
   });
 
@@ -106,7 +127,7 @@ test("setup treats custom providers with app-server-ready config as ready", () =
   installFakeCodex(binDir, "env-key-provider");
 
   const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
+    cwd: makeTempDir(),
     env: buildEnv(binDir)
   });
 
@@ -124,7 +145,7 @@ test("setup reports not ready when app-server config read fails", () => {
   installFakeCodex(binDir, "config-read-fails");
 
   const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
+    cwd: makeTempDir(),
     env: buildEnv(binDir)
   });
 
@@ -191,140 +212,6 @@ test("task runs without auth preflight so Codex can refresh an expired session",
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Handled the requested task/);
-});
-
-test("transfer delegates the current Claude session directly to native import", () => {
-  const home = makeTempDir();
-  const repo = path.join(home, "repo");
-  const binDir = makeTempDir();
-  const sessionId = "sess-native-transfer";
-  fs.mkdirSync(repo, { recursive: true });
-  const projectDir = path.join(home, ".claude", "projects", "-repo");
-  const sourcePath = path.join(projectDir, `${sessionId}.jsonl`);
-  fs.mkdirSync(projectDir, { recursive: true });
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-
-  fs.writeFileSync(
-    sourcePath,
-    [
-      { type: "custom-title", customTitle: "Native transfer" },
-      { type: "user", cwd: repo, message: { role: "user", content: "Initial request" } },
-      { type: "assistant", cwd: repo, message: { role: "assistant", content: "Initial answer" } },
-      { type: "user", cwd: repo, message: { role: "user", content: "/codex:transfer" } }
-    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
-    "utf8"
-  );
-  const result = run("node", [SCRIPT, "transfer", "--json"], {
-    cwd: repo,
-    env: {
-      ...buildEnv(binDir),
-      HOME: home,
-      CODEX_HOME: path.join(home, ".codex"),
-      CODEX_COMPANION_TRANSCRIPT_PATH: sourcePath
-    }
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const payload = JSON.parse(result.stdout);
-  const canonicalSourcePath = fs.realpathSync(sourcePath);
-  assert.equal(payload.threadId, "thr_1");
-  assert.equal(payload.resumeCommand, "codex resume thr_1");
-  assert.equal(payload.sourcePath, canonicalSourcePath);
-  assert.equal(payload.sessionId, sessionId);
-
-  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
-  assert.equal(fakeState.threads.length, 1);
-  assert.equal(fakeState.threads[0].ephemeral, false);
-  assert.equal(fakeState.threads[0].name, "Native transfer");
-  assert.equal(fakeState.lastExternalAgentImport.sourcePath, canonicalSourcePath);
-  assert.deepEqual(
-    fakeState.threads[0].visibleMessages.map((message) => message.text),
-    ["Initial request", "Initial answer", "/codex:transfer"]
-  );
-});
-
-test("transfer reports an actionable upgrade error when native import is unsupported", () => {
-  const home = makeTempDir();
-  const repo = path.join(home, "repo");
-  const binDir = makeTempDir();
-  const projectDir = path.join(home, ".claude", "projects", "-repo");
-  const sourcePath = path.join(projectDir, "session.jsonl");
-  fs.mkdirSync(repo, { recursive: true });
-  fs.mkdirSync(projectDir, { recursive: true });
-  installFakeCodex(binDir, "external-import-unsupported");
-  initGitRepo(repo);
-  fs.writeFileSync(
-    sourcePath,
-    `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Continue this work." } })}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath, "--json"], {
-    cwd: repo,
-    env: {
-      ...buildEnv(binDir),
-      HOME: home,
-      CODEX_HOME: path.join(home, ".codex")
-    }
-  });
-
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /does not support Claude session transfer/);
-  assert.match(result.stderr, /@openai\/codex@latest/);
-});
-
-test("transfer fails visibly when native import completes without a ledger record", () => {
-  const home = makeTempDir();
-  const repo = path.join(home, "repo");
-  const binDir = makeTempDir();
-  const projectDir = path.join(home, ".claude", "projects", "-repo");
-  const sourcePath = path.join(projectDir, "session.jsonl");
-  fs.mkdirSync(repo, { recursive: true });
-  fs.mkdirSync(projectDir, { recursive: true });
-  installFakeCodex(binDir, "external-import-fails");
-  initGitRepo(repo);
-  fs.writeFileSync(
-    sourcePath,
-    `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Do not lose this request." } })}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
-    cwd: repo,
-    env: {
-      ...buildEnv(binDir),
-      HOME: home,
-      CODEX_HOME: path.join(home, ".codex")
-    }
-  });
-
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /did not record an imported thread/);
-});
-
-test("transfer rejects sources outside the Claude projects directory", () => {
-  const home = makeTempDir();
-  const repo = path.join(home, "repo");
-  const binDir = makeTempDir();
-  const sourcePath = path.join(home, "session.jsonl");
-  fs.mkdirSync(repo, { recursive: true });
-  fs.mkdirSync(path.join(home, ".claude", "projects"), { recursive: true });
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(
-    sourcePath,
-    `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Outside source." } })}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
-    cwd: repo,
-    env: { ...buildEnv(binDir), HOME: home }
-  });
-
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /only from .*\.claude.*projects/);
 });
 
 test("task reports the actual Codex auth error when the run is rejected", () => {
@@ -397,14 +284,15 @@ test("adversarial review accepts the same base-branch targeting as review", () =
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = items[0].id;\n");
 
-  const result = run("node", [SCRIPT, "adversarial-review", "--base", "main"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Branch review against main|against main/i);
-  assert.match(result.stdout, /Missing empty-state guard/);
+  for (const args of [["--base", "main"], ["check retries --base main"]]) {
+    const result = run("node", [SCRIPT, "adversarial-review", ...args], {
+      cwd: repo,
+      env: buildEnv(binDir)
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Branch review against main|against main/i);
+    assert.match(result.stdout, /Missing empty-state guard/);
+  }
 });
 
 test("adversarial review asks Codex to inspect larger diffs itself", () => {
@@ -570,7 +458,7 @@ test("task-resume-candidate returns the latest rescue thread from the current se
   assert.equal(payload.candidate.threadId, "thr_current");
 });
 
-test("task --resume-last does not resume a task from another Claude session", () => {
+test("task --resume-last does not resume a task from another session", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const statePath = path.join(binDir, "fake-codex-state.json");
@@ -614,7 +502,7 @@ test("task --resume-last does not resume a task from another Claude session", ()
   assert.equal(fakeState.lastTurnStart.prompt, "initial task");
 });
 
-test("task --resume-last ignores running tasks from other Claude sessions", () => {
+test("task --resume-last ignores running tasks from other sessions", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir);
@@ -667,35 +555,6 @@ test("task --resume-last ignores running tasks from other Claude sessions", () =
   });
   assert.equal(resume.status, 1);
   assert.match(resume.stderr, /No previous Codex task thread was found for this repository\./);
-});
-
-test("session start hook exports the Claude session id, transcript path, and plugin data dir", () => {
-  const repo = makeTempDir();
-  const envFile = path.join(makeTempDir(), "claude-env.sh");
-  fs.writeFileSync(envFile, "", "utf8");
-  const pluginDataDir = makeTempDir();
-  const transcriptPath = path.join(repo, "session.jsonl");
-
-  const result = run("node", [SESSION_HOOK, "SessionStart"], {
-    cwd: repo,
-    env: {
-      ...process.env,
-      CLAUDE_ENV_FILE: envFile,
-      CLAUDE_PLUGIN_DATA: pluginDataDir
-    },
-    input: JSON.stringify({
-      hook_event_name: "SessionStart",
-      session_id: "sess-current",
-      transcript_path: transcriptPath,
-      cwd: repo
-    })
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(
-    fs.readFileSync(envFile, "utf8"),
-    `export CODEX_COMPANION_SESSION_ID='sess-current'\nexport CODEX_COMPANION_TRANSCRIPT_PATH='${transcriptPath}'\nexport CLAUDE_PLUGIN_DATA='${pluginDataDir}'\n`
-  );
 });
 
 test("write task output focuses on the Codex result without generic follow-up hints", () => {
@@ -890,7 +749,11 @@ test("task can finish after subagent work even if the parent turn/completed even
   assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
 });
 
-test("task using the shared broker still completes when Codex spawns subagents", () => {
+test("task using the shared broker still completes when Codex spawns subagents", async (t) => {
+  if (!(await canConnectLocalSockets())) {
+    t.skip("local Unix socket connect blocked by sandbox (EPERM)");
+    return;
+  }
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir, "with-subagent");
@@ -907,9 +770,7 @@ test("task using the shared broker still completes when Codex spawns subagents",
   });
   assert.equal(review.status, 0, review.stderr);
 
-  if (!loadBrokerSession(repo)) {
-    return;
-  }
+  assert.notEqual(loadBrokerSession(repo), null);
 
   const result = run("node", [SCRIPT, "task", "challenge the current design"], {
     cwd: repo,
@@ -1031,37 +892,6 @@ test("adversarial review rejects staged-only scope to match review target select
   assert.match(result.stderr, /Use one of: auto, working-tree, branch, or pass --base <ref>/i);
 });
 
-test("review accepts --background while still running as a tracked review job", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-
-  const launched = run("node", [SCRIPT, "review", "--background", "--json"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(launched.status, 0, launched.stderr);
-  const launchPayload = JSON.parse(launched.stdout);
-  assert.equal(launchPayload.review, "Review");
-  assert.match(launchPayload.codex.stdout, /No material issues found/);
-
-  const status = run("node", [SCRIPT, "status"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /# Codex Status/);
-  assert.match(status.stdout, /Codex Review/);
-  assert.match(status.stdout, /completed/);
-});
-
 test("status shows phases, hints, and the latest finished job", () => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);
@@ -1128,6 +958,20 @@ test("status shows phases, hints, and the latest finished job", () => {
             startedAt: "2026-03-18T15:10:05.000Z",
             completedAt: "2026-03-18T15:11:10.000Z",
             updatedAt: "2026-03-18T15:11:10.000Z"
+          },
+          {
+            id: "task-done",
+            status: "completed",
+            kindLabel: "task",
+            title: "Codex Task",
+            jobClass: "task",
+            resumable: true,
+            threadId: "thr_task_done",
+            summary: "Fix auth validation",
+            createdAt: "2026-03-18T15:05:00.000Z",
+            startedAt: "2026-03-18T15:05:05.000Z",
+            completedAt: "2026-03-18T15:06:10.000Z",
+            updatedAt: "2026-03-18T15:06:10.000Z"
           }
         ]
       },
@@ -1152,15 +996,16 @@ test("status shows phases, hints, and the latest finished job", () => {
   assert.match(result.stdout, /Session runtime: direct startup/);
   assert.match(result.stdout, /Phase: reviewing/);
   assert.match(result.stdout, /Codex session ID: thr_1/);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_1/);
+  assert.doesNotMatch(result.stdout, /Resume in Codex: codex resume thr_1/);
   assert.match(result.stdout, /Thread ready \(thr_1\)\./);
   assert.match(result.stdout, /Reviewer started: current changes/);
   assert.match(result.stdout, /Duration: 1m 5s/);
   assert.match(result.stdout, /Codex session ID: thr_done/);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_done/);
+  assert.doesNotMatch(result.stdout, /Resume in Codex: codex resume thr_done/);
+  assert.match(result.stdout, /Resume in Codex: codex resume thr_task_done/);
 });
 
-test("status without a job id only shows jobs from the current Claude session", () => {
+test("status without a job id only shows jobs from the current session", () => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);
   const jobsDir = path.join(stateDir, "jobs");
@@ -1350,6 +1195,10 @@ test("status --wait times out cleanly when a job is still active", () => {
   assert.equal(payload.job.id, "task-live");
   assert.equal(payload.job.status, "running");
   assert.equal(payload.waitTimedOut, true);
+
+  const quoted = run("node", [SCRIPT, "status", "task-live --wait --timeout-ms 25 --json"], { cwd: workspace });
+  assert.equal(quoted.status, 0, quoted.stderr);
+  assert.equal(JSON.parse(quoted.stdout).waitTimedOut, true);
 });
 
 test("result returns the stored output for the latest finished job by default", () => {
@@ -1411,11 +1260,11 @@ test("result returns the stored output for the latest finished job by default", 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     result.stdout,
-    "Reviewed uncommitted changes.\nNo material issues found.\n\nCodex session ID: thr_review_finished\nResume in Codex: codex resume thr_review_finished\n"
+    "Reviewed uncommitted changes.\nNo material issues found.\n\nCodex session ID: thr_review_finished\n"
   );
 });
 
-test("result without a job id prefers the latest finished job from the current Claude session", () => {
+test("result without a job id prefers the latest finished job from the current session", () => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);
   const jobsDir = path.join(stateDir, "jobs");
@@ -1509,7 +1358,7 @@ test("result without a job id prefers the latest finished job from the current C
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     result.stdout,
-    "Current session output.\n\nCodex session ID: thr_current\nResume in Codex: codex resume thr_current\n"
+    "Current session output.\n\nCodex session ID: thr_current\n"
   );
 });
 
@@ -1634,7 +1483,7 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
   assert.match(fs.readFileSync(logFile, "utf8"), /Cancelled by user/);
 });
 
-test("cancel without a job id ignores active jobs from other Claude sessions", () => {
+test("cancel without a job id ignores active jobs from other sessions", () => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);
   const jobsDir = path.join(stateDir, "jobs");
@@ -1689,7 +1538,7 @@ test("cancel without a job id ignores active jobs from other Claude sessions", (
   assert.equal(state.jobs[0].status, "running");
 });
 
-test("cancel with a job id can still target an active job from another Claude session", () => {
+test("cancel with a job id can still target an active job from another session", () => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);
   const jobsDir = path.join(stateDir, "jobs");
@@ -1737,7 +1586,11 @@ test("cancel with a job id can still target an active job from another Claude se
   assert.equal(state.jobs[0].status, "cancelled");
 });
 
-test("cancel sends turn interrupt to the shared app-server before killing a brokered task", async () => {
+test("cancel sends turn interrupt to the shared app-server before killing a brokered task", async (t) => {
+  if (!(await canConnectLocalSockets())) {
+    t.skip("local Unix socket connect blocked by sandbox (EPERM)");
+    return;
+  }
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const fakeStatePath = path.join(binDir, "fake-codex-state.json");
@@ -1977,6 +1830,21 @@ test("stop hook runs a stop-time review task and blocks on findings when the rev
   });
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /Codex Stop Gate Review/);
+
+  const retry = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({ cwd: repo, session_id: "sess-stop-review", stop_hook_active: true })
+  });
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(retry.stdout, "");
+  assert.equal(listJobs(repo).filter((job) => job.sessionId === "sess-stop-review").length, 1);
+  const candidate = run("node", [SCRIPT, "task-resume-candidate", "--json"], {
+    cwd: repo,
+    env: { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-stop-review" }
+  });
+  assert.equal(candidate.status, 0, candidate.stderr);
+  assert.equal(JSON.parse(candidate.stdout).available, false);
 });
 
 test("stop hook logs running tasks to stderr without blocking when the review gate is disabled", () => {
@@ -2030,7 +1898,7 @@ test("stop hook logs running tasks to stderr without blocking when the review ga
   });
 
   assert.equal(blocked.status, 0, blocked.stderr);
-  assert.equal(blocked.stdout.trim(), "");
+  assert.equal(blocked.stdout, "");
   assert.match(blocked.stderr, /Codex task task-live is still running/i);
   assert.match(blocked.stderr, /\/codex:status/i);
   assert.match(blocked.stderr, /\/codex:cancel task-live/i);
@@ -2058,7 +1926,7 @@ test("stop hook allows the stop when the review gate is enabled and the stop-tim
   });
 
   assert.equal(allowed.status, 0, allowed.stderr);
-  assert.equal(allowed.stdout.trim(), "");
+  assert.equal(allowed.stdout, "");
 });
 
 test("stop hook does not block when Codex is unavailable even if the review gate is enabled", () => {
@@ -2069,21 +1937,19 @@ test("stop hook does not block when Codex is unavailable even if the review gate
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
   const setup = run(process.execPath, [SCRIPT, "setup", "--enable-review-gate", "--json"], {
-    cwd: repo
+    cwd: repo,
+    env: withEnvPath("")
   });
   assert.equal(setup.status, 0, setup.stderr);
 
   const allowed = run(process.execPath, [STOP_HOOK], {
     cwd: repo,
-    env: {
-      ...process.env,
-      PATH: ""
-    },
+    env: withEnvPath(""),
     input: JSON.stringify({ cwd: repo })
   });
 
   assert.equal(allowed.status, 0, allowed.stderr);
-  assert.equal(allowed.stdout.trim(), "");
+  assert.equal(allowed.stdout, "");
   assert.match(allowed.stderr, /Codex is not set up for the review gate/i);
   assert.match(allowed.stderr, /Run \/codex:setup/i);
 });
@@ -2116,7 +1982,188 @@ test("stop hook runs the actual task when auth status looks stale", () => {
   assert.match(payload.reason, /Missing empty-state guard/i);
 });
 
-test("commands lazily start and reuse one shared app-server after first use", async () => {
+test("task --thread-id resumes the requested Codex thread explicitly", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const first = run("node", [SCRIPT, "task", "--json", "first thread task"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(first.status, 0, first.stderr);
+  const firstThreadId = JSON.parse(first.stdout).threadId;
+
+  const second = run("node", [SCRIPT, "task", "--fresh", "--json", "second thread task"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(second.status, 0, second.stderr);
+  const secondThreadId = JSON.parse(second.stdout).threadId;
+  assert.notEqual(secondThreadId, firstThreadId);
+
+  const resumed = run("node", [SCRIPT, "task", "--thread-id", firstThreadId, "follow up on first"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(fakeState.lastTurnStart.threadId, firstThreadId);
+  assert.equal(fakeState.lastTurnStart.prompt, "follow up on first");
+});
+
+test("session start cleans up dead stale broker state without touching live brokers", async (t) => {
+  const repo = makeTempDir();
+  const liveRepo = makeTempDir();
+  initGitRepo(repo);
+  initGitRepo(liveRepo);
+
+  const staleDir = createBrokerSessionDir();
+  t.after(() => teardownBrokerSession({ sessionDir: staleDir, pidFile: null, logFile: null }));
+  saveBrokerSession(repo, {
+    endpoint: createBrokerEndpoint(staleDir),
+    pidFile: path.join(staleDir, "missing.pid"),
+    logFile: path.join(staleDir, "missing.log")
+  });
+
+  const liveDir = createBrokerSessionDir();
+  const liveEndpoint = createBrokerEndpoint(liveDir);
+  const liveSocketPath = liveEndpoint.replace(/^(unix|pipe):/, "");
+  const server = net.createServer((socket) => {
+    socket.on("data", () => {});
+  });
+  await new Promise((resolve) => server.listen(liveSocketPath, resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    teardownBrokerSession({ endpoint: liveEndpoint, sessionDir: liveDir, pidFile: null, logFile: null });
+  });
+  saveBrokerSession(liveRepo, {
+    endpoint: liveEndpoint,
+    sessionDir: liveDir
+  });
+
+  assert.notEqual(loadBrokerSession(repo), null);
+  assert.notEqual(loadBrokerSession(liveRepo), null);
+
+  for (const cwd of [repo, liveRepo]) {
+    const result = run("node", [SESSION_HOOK], {
+      cwd,
+      timeout: 5000,
+      input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "sess-start", cwd })
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+  }
+  assert.equal(loadBrokerSession(repo), null);
+  assert.equal(loadBrokerSession(liveRepo)?.endpoint, liveEndpoint);
+  if (process.platform !== "win32" && process.getuid() !== 0) {
+    fs.chmodSync(liveDir, 0o000);
+    try {
+      assert.throws(() => fs.lstatSync(liveSocketPath), { code: /^(EACCES|EPERM)$/ });
+      const result = run("node", [SESSION_HOOK], {
+        cwd: liveRepo,
+        timeout: 5000,
+        input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "restricted", cwd: liveRepo })
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(loadBrokerSession(liveRepo)?.endpoint, liveEndpoint);
+    } finally {
+      fs.chmodSync(liveDir, 0o700);
+    }
+  }
+});
+
+test("app-server-broker shuts down automatically after idle timeout and clears broker.json", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const socketDir = createBrokerSessionDir();
+  const endpoint = createBrokerEndpoint(socketDir);
+  const pidFile = path.join(socketDir, "broker.pid");
+  const brokerScript = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
+  t.after(() => teardownBrokerSession({ endpoint, sessionDir: socketDir, pidFile, logFile: null }));
+
+  saveBrokerSession(repo, {
+    endpoint,
+    pidFile,
+    sessionDir: socketDir
+  });
+
+  const broker = spawn(
+    process.execPath,
+    [brokerScript, "serve", "--endpoint", endpoint, "--cwd", repo, "--pid-file", pidFile],
+    {
+      cwd: repo,
+      env: {
+        ...buildEnv(binDir),
+        CODEX_COMPANION_BROKER_IDLE_MS: "200"
+      },
+      stdio: ["ignore", "ignore", "pipe"]
+    }
+  );
+  let stderr = "";
+  broker.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+
+  const exited = await new Promise((resolve) => {
+    const timeout = setTimeout(() => {
+      broker.kill("SIGKILL");
+      resolve(null);
+    }, 5000);
+    broker.on("exit", (code) => {
+      clearTimeout(timeout);
+      resolve(code);
+    });
+  });
+
+  assert.equal(exited, 0, stderr);
+  assert.equal(fs.existsSync(pidFile), false);
+  assert.equal(loadBrokerSession(repo), null);
+});
+
+test("broker retires when a disconnected client's account request never settles", async (t) => {
+  if (!(await canConnectLocalSockets())) {
+    t.skip("local Unix socket connect blocked by sandbox (EPERM)");
+    return;
+  }
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "account-read-stalls");
+  initGitRepo(repo);
+  const sessionDir = createBrokerSessionDir();
+  const endpoint = createBrokerEndpoint(sessionDir);
+  const pidFile = path.join(sessionDir, "broker.pid");
+  const logFile = path.join(sessionDir, "broker.log");
+  const broker = spawnBrokerProcess({
+    scriptPath: path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs"),
+    cwd: repo, endpoint, pidFile, logFile,
+    env: { ...buildEnv(binDir), CODEX_COMPANION_BROKER_IDLE_MS: "1000" }
+  });
+  t.after(() => teardownBrokerSession({ endpoint, pidFile, logFile, sessionDir, pid: broker.pid }));
+  assert.equal(await waitForBrokerEndpoint(endpoint, 5000), true);
+  const client = await CodexAppServerClient.connect(repo, { brokerEndpoint: endpoint, allowDirectFallback: false });
+  try {
+    await assert.rejects(client.request("account/read", { refreshToken: false }, { timeoutMs: 250 }), /timed out/);
+  } finally {
+    await client.close();
+  }
+  await waitFor(() => broker.exitCode === 0);
+  assert.equal(fs.existsSync(pidFile), false);
+});
+
+test("commands lazily start and reuse one shared app-server after first use", async (t) => {
+  if (!(await canConnectLocalSockets())) {
+    t.skip("local Unix socket connect blocked by sandbox (EPERM)");
+    return;
+  }
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const fakeStatePath = path.join(binDir, "fake-codex-state.json");
@@ -2137,9 +2184,7 @@ test("commands lazily start and reuse one shared app-server after first use", as
   assert.equal(review.status, 0, review.stderr);
 
   const brokerSession = loadBrokerSession(repo);
-  if (!brokerSession) {
-    return;
-  }
+  assert.notEqual(brokerSession, null);
 
   const adversarial = run("node", [SCRIPT, "adversarial-review"], {
     cwd: repo,
@@ -2161,7 +2206,11 @@ test("commands lazily start and reuse one shared app-server after first use", as
   assert.equal(cleanup.status, 0, cleanup.stderr);
 });
 
-test("setup reuses an existing shared app-server without starting another one", () => {
+test("setup reuses an existing shared app-server without starting another one", async (t) => {
+  if (!(await canConnectLocalSockets())) {
+    t.skip("local Unix socket connect blocked by sandbox (EPERM)");
+    return;
+  }
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const fakeStatePath = path.join(binDir, "fake-codex-state.json");
@@ -2182,9 +2231,7 @@ test("setup reuses an existing shared app-server without starting another one", 
   assert.equal(review.status, 0, review.stderr);
 
   const brokerSession = loadBrokerSession(repo);
-  if (!brokerSession) {
-    return;
-  }
+  assert.notEqual(brokerSession, null);
 
   const setup = run("node", [SCRIPT, "setup", "--json"], {
     cwd: repo,
@@ -2206,7 +2253,11 @@ test("setup reuses an existing shared app-server without starting another one", 
   assert.equal(cleanup.status, 0, cleanup.stderr);
 });
 
-test("status reports shared session runtime when a lazy broker is active", () => {
+test("status reports shared session runtime when a lazy broker is active", async (t) => {
+  if (!(await canConnectLocalSockets())) {
+    t.skip("local Unix socket connect blocked by sandbox (EPERM)");
+    return;
+  }
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir);
@@ -2222,9 +2273,7 @@ test("status reports shared session runtime when a lazy broker is active", () =>
   });
   assert.equal(review.status, 0, review.stderr);
 
-  if (!loadBrokerSession(repo)) {
-    return;
-  }
+  assert.notEqual(loadBrokerSession(repo), null);
 
   const result = run("node", [SCRIPT, "status"], {
     cwd: repo,
@@ -2235,25 +2284,1126 @@ test("status reports shared session runtime when a lazy broker is active", () =>
   assert.match(result.stdout, /Session runtime: shared session/);
 });
 
-test("setup and status honor --cwd when reading shared session runtime", () => {
+test("setup and status honor --cwd when reading shared session runtime", async (t) => {
   const targetWorkspace = makeTempDir();
   const invocationWorkspace = makeTempDir();
-
-  saveBrokerSession(targetWorkspace, {
-    endpoint: "unix:/tmp/fake-broker.sock"
+  const sockDir = createBrokerSessionDir();
+  const endpoint = createBrokerEndpoint(sockDir);
+  const socketPath = endpoint.replace(/^(unix|pipe):/, "");
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    teardownBrokerSession({ endpoint, sessionDir: sockDir, pidFile: null, logFile: null });
   });
 
-  const status = run("node", [SCRIPT, "status", "--cwd", targetWorkspace], {
-    cwd: invocationWorkspace
+  saveBrokerSession(targetWorkspace, {
+    endpoint,
+    sessionDir: sockDir
+  });
+
+  const emptyBinDir = makeTempDir();
+  const isolatedEnv = withEnvPath(emptyBinDir);
+
+  const status = run(process.execPath, [SCRIPT, "status", "--cwd", targetWorkspace], {
+    cwd: invocationWorkspace,
+    env: isolatedEnv
   });
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /Session runtime: shared session/);
 
-  const setup = run("node", [SCRIPT, "setup", "--cwd", targetWorkspace, "--json"], {
-    cwd: invocationWorkspace
+  const setup = run(process.execPath, [SCRIPT, "setup", "--cwd", targetWorkspace, "--json"], {
+    cwd: invocationWorkspace,
+    env: isolatedEnv
   });
   assert.equal(setup.status, 0, setup.stderr);
   const payload = JSON.parse(setup.stdout);
   assert.equal(payload.sessionRuntime.mode, "shared");
-  assert.equal(payload.sessionRuntime.endpoint, "unix:/tmp/fake-broker.sock");
+  assert.equal(payload.sessionRuntime.endpoint, endpoint);
+});
+
+test("setup clears stale broker.json and falls back cleanly when broker socket disappeared", (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const staleDir = createBrokerSessionDir();
+  t.after(() => teardownBrokerSession({ sessionDir: staleDir, pidFile: null, logFile: null }));
+  saveBrokerSession(repo, {
+    endpoint: createBrokerEndpoint(staleDir),
+    sessionDir: staleDir
+  });
+
+  const setup = run("node", [SCRIPT, "setup", "--cwd", repo, "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(setup.status, 0, setup.stderr);
+  const payload = JSON.parse(setup.stdout);
+  assert.equal(payload.ready, true);
+  assert.equal(payload.sessionRuntime.mode, "direct");
+  assert.equal(loadBrokerSession(repo), null);
+});
+
+test("resuming a prior write task with read-only mode enforces readOnly sandboxPolicy on turn/start", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const first = run("node", [SCRIPT, "task", "--write", "make initial change"], {
+    cwd: repo,
+    env: {
+      ...buildEnv(binDir),
+      CODEX_COMPANION_SESSION_ID: "sess-sandbox-resume"
+    }
+  });
+  assert.equal(first.status, 0, first.stderr);
+
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "inspect result read-only"], {
+    cwd: repo,
+    env: {
+      ...buildEnv(binDir),
+      CODEX_COMPANION_SESSION_ID: "sess-sandbox-resume"
+    }
+  });
+  assert.equal(resumed.status, 0, resumed.stderr);
+
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.deepEqual(fakeState.lastTurnStart.sandboxPolicy, {
+    type: "readOnly",
+    networkAccess: false
+  });
+});
+
+test("cancelled queued jobs are not resurrected when task-worker starts", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const jobId = "task-cancelled-before-boot";
+  writeJobFile(repo, jobId, {
+    id: jobId,
+    status: "cancelled",
+    phase: "cancelled",
+    workspaceRoot: repo,
+    request: {
+      cwd: repo,
+      prompt: "should never run",
+      write: true,
+      jobId
+    }
+  });
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [
+      {
+        id: jobId,
+        status: "cancelled",
+        phase: "cancelled",
+        updatedAt: new Date().toISOString()
+      }
+    ]
+  });
+
+  const worker = run("node", [SCRIPT, "task-worker", "--cwd", repo, "--job-id", jobId], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(worker.status, 0, worker.stderr);
+  assert.equal(listJobs(repo).find((entry) => entry.id === jobId)?.status, "cancelled");
+  assert.equal(fs.existsSync(path.join(binDir, "fake-codex-state.json")), false);
+});
+
+test("single-argument task prompt mentioning --write stays read-only", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const result = run("node", [SCRIPT, "task", "explain why --write failed on Windows"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(result.status, 0, result.stderr);
+
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.deepEqual(fakeState.lastTurnStart.sandboxPolicy, {
+    type: "readOnly",
+    networkAccess: false
+  });
+  assert.equal(fakeState.lastTurnStart.model, null);
+  assert.match(fakeState.lastTurnStart.prompt, /--write/);
+});
+
+test("stop hook preserves multi-line BLOCK reason details and status reconciles dead worker PIDs", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "multiline-block");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(setup.status, 0, setup.stderr);
+
+  const blocked = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({ cwd: repo })
+  });
+  assert.equal(blocked.status, 0, blocked.stderr);
+  const hookPayload = JSON.parse(blocked.stdout);
+  assert.equal(hookPayload.decision, "block");
+  assert.match(hookPayload.reason, /Second line concrete detail at src\/app\.js:9/);
+
+  const deadJobId = "task-crashed-worker";
+  writeJobFile(repo, deadJobId, {
+    id: deadJobId,
+    status: "running",
+    phase: "running",
+    executionMode: "worker",
+    pid: 999999,
+    workspaceRoot: repo
+  });
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: true },
+    jobs: [
+      {
+        id: deadJobId,
+        status: "running",
+        phase: "running",
+        executionMode: "worker",
+        pid: 999999,
+        updatedAt: new Date().toISOString()
+      }
+    ]
+  });
+
+  const statusRes = run("node", [SCRIPT, "status", deadJobId, "--cwd", repo, "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(statusRes.status, 0, statusRes.stderr);
+  const reconciled = JSON.parse(statusRes.stdout).job;
+  assert.equal(reconciled.status, "failed");
+  assert.equal(reconciled.pid, null);
+  assert.match(reconciled.errorMessage, /exited unexpectedly/);
+});
+
+test("withBrokerLock releases queue on error and ensureBrokerSession preserves EPERM brokers", async (t) => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+
+  await assert.rejects(
+    withBrokerLock(repo, async () => {
+      throw new Error("boom inside lock");
+    }),
+    /boom inside lock/
+  );
+  const second = await withBrokerLock(repo, async () => "ok");
+  assert.equal(second, "ok");
+
+  if (!(await canConnectLocalSockets())) {
+    const liveDir = createBrokerSessionDir();
+    const endpoint = createBrokerEndpoint(liveDir);
+    const socketPath = parseBrokerEndpoint(endpoint).path;
+    const server = net.createServer();
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+    let killCalled = false;
+    t.after(async () => {
+      await new Promise((resolve) => server.close(resolve));
+      teardownBrokerSession({ endpoint, sessionDir: liveDir, pidFile: null, logFile: null });
+      clearBrokerSession(repo);
+    });
+    saveBrokerSession(repo, {
+      endpoint,
+      sessionDir: liveDir,
+      pid: process.pid
+    });
+
+    const resolved = await ensureBrokerSession(repo, {
+      killProcess: () => {
+        killCalled = true;
+      }
+    });
+    assert.equal(resolved, null);
+    assert.equal(killCalled, false);
+    assert.notEqual(loadBrokerSession(repo), null);
+  }
+});
+
+test("reconcileStaleJobs marks dead launcher jobs failed and getResult reconciles crashed workers", async () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+
+  const deadLauncher = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+  const deadLauncherPid = deadLauncher.pid;
+  await new Promise((resolve) => deadLauncher.once("exit", resolve));
+
+  const deadWorker = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+  const deadWorkerPid = deadWorker.pid;
+  await new Promise((resolve) => deadWorker.once("exit", resolve));
+
+  const queuedJob = {
+    id: "task-dead-launcher",
+    kind: "task",
+    title: "Queued Task",
+    status: "queued",
+    phase: "queued",
+    workspaceRoot: repo,
+    pid: null,
+    launcherPid: deadLauncherPid,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  };
+  const runningJob = {
+    id: "task-dead-worker",
+    kind: "task",
+    title: "Crashed Task",
+    status: "running",
+    phase: "running",
+    workspaceRoot: repo,
+    pid: deadWorkerPid,
+    createdAt: "2026-01-01T00:00:01.000Z",
+    updatedAt: "2026-01-01T00:00:01.000Z"
+  };
+
+  writeJobFile(repo, queuedJob.id, queuedJob);
+  writeJobFile(repo, runningJob.id, runningJob);
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [runningJob, queuedJob]
+  });
+
+  const reconciled = reconcileStaleJobs(repo);
+  assert.deepEqual(reconciled.sort(), ["task-dead-launcher", "task-dead-worker"]);
+
+  const afterLauncher = listJobs(repo).find((job) => job.id === "task-dead-launcher");
+  assert.equal(afterLauncher.status, "failed");
+  assert.equal(afterLauncher.launcherPid, null);
+  assert.match(afterLauncher.errorMessage, /launcher exited before starting the worker/i);
+
+  // Also verify getResult reconciles a dead worker without requiring an explicit status call first.
+  const deadWorker2 = {
+    ...runningJob,
+    id: "task-direct-result-reconcile",
+    pid: deadWorkerPid
+  };
+  writeJobFile(repo, deadWorker2.id, deadWorker2);
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [deadWorker2, ...Array.from({ length: 50 }, (_, index) => ({
+      id: `completed-${index}`,
+      status: "completed",
+      updatedAt: "2026-01-01T00:01:00.000Z"
+    }))]
+  });
+  const result = getResult({ cwd: repo, jobId: deadWorker2.id });
+  assert.equal(result.payload.job.status, "failed");
+  assert.match(result.rendered, /^Codex task failed:/);
+});
+
+test("resolveResultJob and resolveCancelableJob report accurate status and missing errors", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+
+  const activeJob = {
+    id: "task-live-123",
+    kind: "task",
+    title: "Live Task",
+    status: "running",
+    phase: "running",
+    workspaceRoot: repo,
+    pid: process.pid,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  };
+  writeJobFile(repo, activeJob.id, activeJob);
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [activeJob]
+  });
+
+  assert.throws(
+    () => resolveResultJob(repo, "task-live-123"),
+    /Job task-live-123 is still running\./
+  );
+  assert.throws(
+    () => resolveCancelableJob(repo, "unknown-job"),
+    /No active job found for "unknown-job"\./
+  );
+});
+
+test("teardownBrokerSession skips POSIX signal on mismatched process and interruptAppServerTurn skips cold spawn", async () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+
+  let killed = false;
+  teardownBrokerSession({
+    endpoint: null,
+    pidFile: null,
+    logFile: null,
+    sessionDir: null,
+    pid: 99999,
+    platform: "darwin",
+    isProcessMatchingImpl: () => false,
+    killProcess: () => {
+      killed = true;
+    }
+  });
+  assert.equal(killed, false);
+
+  const interrupt = await interruptAppServerTurn(repo, { threadId: "thr_1", turnId: "turn_1" });
+  assert.equal(interrupt.attempted, false);
+  assert.equal(interrupt.interrupted, false);
+});
+
+test("runTask rejects resuming a thread with an active turn", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "resume-active-thread");
+  initGitRepo(repo);
+  fs.writeFileSync(
+    path.join(binDir, "fake-codex-state.json"),
+    JSON.stringify(
+      {
+        nextThreadId: 2,
+        nextTurnId: 2,
+        appServerStarts: 0,
+        threads: [
+          {
+            id: "thr_active",
+            cwd: repo,
+            name: "Active Thread",
+            preview: "",
+            ephemeral: false,
+            createdAt: 1,
+            updatedAt: 1
+          }
+        ],
+        capabilities: null,
+        lastInterrupt: null
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+
+  const serviceUrl = pathToFileURL(path.join(PLUGIN_ROOT, "scripts", "lib", "companion-service.mjs")).href;
+  const result = run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { runTask } from ${JSON.stringify(serviceUrl)}; await runTask({ cwd: ${JSON.stringify(repo)}, threadId: "thr_active", prompt: "follow up" });`
+    ],
+    {
+      cwd: repo,
+      env: buildEnv(binDir)
+    }
+  );
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Codex thread thr_active has an active turn\./);
+});
+
+test("CodexAppServerClient.connect fails fast on pre-connect errors and initializeTimeoutMs", async (t) => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+
+  // Disallowing direct fallback rejects when no broker endpoint exists.
+  await assert.rejects(
+    CodexAppServerClient.connect(repo, {
+      reuseExistingBroker: true,
+      allowDirectFallback: false
+    }),
+    /No active app-server broker session found/
+  );
+
+  // Malformed broker endpoint throws before socket creation and must not hang in close().
+  await assert.rejects(
+    CodexAppServerClient.connect(repo, {
+      brokerEndpoint: "invalid://bad-endpoint",
+      allowDirectFallback: false
+    }),
+    /Unsupported broker endpoint/
+  );
+
+  if (await canConnectLocalSockets()) {
+    const sockDir = createBrokerSessionDir();
+    const endpoint = createBrokerEndpoint(sockDir);
+    const socketPath = parseBrokerEndpoint(endpoint).path;
+    // Drain the request without replying so the server sees EOF when the client closes.
+    const silentServer = net.createServer((socket) => socket.resume());
+    await new Promise((resolve, reject) => {
+      silentServer.once("error", reject);
+      silentServer.listen(socketPath, resolve);
+    });
+    t.after(async () => {
+      await new Promise((resolve) => silentServer.close(resolve));
+      teardownBrokerSession({ endpoint, sessionDir: sockDir, pidFile: null, logFile: null });
+    });
+
+    await assert.rejects(
+      CodexAppServerClient.connect(repo, {
+        brokerEndpoint: endpoint,
+        initializeTimeoutMs: 120,
+        allowDirectFallback: false
+      }),
+      /timed out after 120ms/i
+    );
+  }
+});
+
+test("turn.error failures surface in the review output and stored job", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "turn-error-failed");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "app.js"), "console.log('v2');\n");
+
+  const env = buildEnv(binDir);
+  const failedReview = run(process.execPath, [SCRIPT, "review", "--scope", "working-tree"], {
+    cwd: repo,
+    env
+  });
+  assert.notEqual(failedReview.status, 0);
+  assert.match(failedReview.stdout + failedReview.stderr, /Provider rate limit exceeded/);
+
+  const reviewJob = listJobs(repo).find((job) => job.jobClass === "review");
+  assert.equal(reviewJob?.status, "failed");
+  assert.match(reviewJob?.errorMessage ?? "", /Provider rate limit exceeded/);
+
+});
+
+test("invalid-json adversarial review exits non-zero and preserves the raw response", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "app.js"), "console.log(1);\n");
+  const badBinDir = makeTempDir();
+  installFakeCodex(badBinDir, "invalid-json");
+  const invalidAdv = run(process.execPath, [SCRIPT, "adversarial-review", "--scope", "working-tree"], {
+    cwd: repo,
+    env: buildEnv(badBinDir)
+  });
+  assert.notEqual(invalidAdv.status, 0);
+  assert.match(invalidAdv.stdout + invalidAdv.stderr, /Raw final message:/);
+
+  const advJob = listJobs(repo).find((job) => job.kind === "adversarial-review");
+  assert.equal(advJob?.status, "failed");
+});
+
+test("cross-process cancelJob refuses unbrokered in-process jobs and SessionStart clears corrupt broker.json", async () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+
+  const inProcJob = {
+    id: "task-inproc-live",
+    kind: "task",
+    title: "In-Process Task",
+    jobClass: "task",
+    executionMode: "in-process",
+    ownerPid: process.pid,
+    pid: null,
+    status: "running",
+    phase: "running",
+    workspaceRoot: repo,
+    threadId: "thr_inproc_1",
+    turnId: "turn_inproc_1",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  };
+  writeJobFile(repo, inProcJob.id, inProcJob);
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [inProcJob]
+  });
+
+  await assert.rejects(
+    cancelJob({ cwd: repo, jobId: inProcJob.id }),
+    /Cannot cancel in-process job task-inproc-live from another process/
+  );
+  const unchanged = listJobs(repo).find((job) => job.id === inProcJob.id);
+  assert.equal(unchanged?.status, "running");
+
+  const brokerPath = path.join(resolveStateDir(repo), "broker.json");
+  fs.writeFileSync(brokerPath, "{}\n", "utf8");
+  assert.equal(loadBrokerSession(repo), null);
+
+  const startHook = run(process.execPath, [SESSION_HOOK, "SessionStart"], {
+    cwd: repo,
+    input: JSON.stringify({ cwd: repo })
+  });
+  assert.equal(startHook.status, 0, startHook.stderr);
+  assert.equal(fs.existsSync(brokerPath), false);
+});
+
+test("runTrackedJob honors pre-start cancelRequestedAt, updates stored summary, and teardownBrokerSession guards Windows PID kill", async () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+
+  const cancelledJob = {
+    id: "task-pre-cancel",
+    kind: "task",
+    title: "Pre-cancelled Task",
+    jobClass: "task",
+    executionMode: "worker",
+    status: "queued",
+    phase: "queued",
+    workspaceRoot: repo,
+    cancelRequestedAt: "2026-01-01T00:00:00.000Z",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  };
+  writeJobFile(repo, cancelledJob.id, cancelledJob);
+  saveState(repo, { version: 1, config: { stopReviewGate: false }, jobs: [cancelledJob] });
+
+  let runnerInvoked = false;
+  const cancelledExecution = await runTrackedJob(
+    cancelledJob,
+    async () => {
+      runnerInvoked = true;
+      return { exitStatus: 0, payload: {}, rendered: "", summary: "should not run" };
+    }
+  );
+  assert.equal(runnerInvoked, false);
+  assert.equal(cancelledExecution.cancelled, true);
+  assert.equal(readStoredJob(repo, cancelledJob.id)?.status, "cancelled");
+
+  const inProcJob = {
+    id: "task-inproc-summary",
+    kind: "task",
+    title: "In-Process Summary",
+    jobClass: "task",
+    summary: "initial summary",
+    workspaceRoot: repo,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  };
+  await runTrackedJob(
+    inProcJob,
+    async () => ({
+      exitStatus: 0,
+      turnStatus: "completed",
+      threadId: "thr_sum",
+      turnId: "turn_sum",
+      payload: { rawOutput: "done" },
+      rendered: "done\n",
+      summary: "final persisted summary"
+    }),
+    { executionOwner: "in-process" }
+  );
+  const storedInProc = readStoredJob(repo, inProcJob.id);
+  assert.equal(storedInProc?.summary, "final persisted summary");
+  if (process.platform !== "win32") {
+    const ownIdentity = getProcessIdentity(process.pid);
+    if (ownIdentity) {
+      assert.equal(storedInProc?.ownerPidStartTime, ownIdentity);
+      assert.equal(isTrackedProcessStillSame(process.pid, "Thu Jan  1 00:00:00 1970"), false);
+    } else {
+      assert.equal(storedInProc?.ownerPidStartTime ?? null, null);
+      assert.equal(isTrackedProcessStillSame(process.pid, "Thu Jan  1 00:00:00 1970"), true);
+    }
+  }
+
+  let winKilled = false;
+  teardownBrokerSession({
+    endpoint: null,
+    pidFile: null,
+    logFile: null,
+    sessionDir: null,
+    pid: 55555,
+    platform: "win32",
+    killProcess: () => {
+      winKilled = true;
+    }
+  });
+  assert.equal(winKilled, false);
+
+  teardownBrokerSession({
+    endpoint: null,
+    pidFile: null,
+    logFile: null,
+    sessionDir: null,
+    pid: 55555,
+    platform: "win32",
+    forceKill: true,
+    killProcess: () => {
+      winKilled = true;
+    }
+  });
+  assert.equal(winKilled, true);
+});
+
+test("app-server-broker rejects non-object JSONL frames with JSON-RPC -32600", async (t) => {
+  if (!(await canConnectLocalSockets())) {
+    t.skip("local Unix socket connect blocked by sandbox (EPERM)");
+    return;
+  }
+
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const sessionDir = createBrokerSessionDir();
+  const endpoint = createBrokerEndpoint(sessionDir);
+  const pidFile = path.join(sessionDir, "broker.pid");
+  const logFile = path.join(sessionDir, "broker.log");
+  const brokerScript = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
+  const brokerChild = spawnBrokerProcess({
+    scriptPath: brokerScript,
+    cwd: repo,
+    endpoint,
+    pidFile,
+    logFile,
+    env: buildEnv(binDir)
+  });
+
+  t.after(async () => {
+    await sendBrokerShutdown(endpoint).catch(() => {});
+    teardownBrokerSession({ endpoint, pidFile, logFile, sessionDir, pid: brokerChild.pid ?? null });
+  });
+
+  const ready = await waitForBrokerEndpoint(endpoint, 5000);
+  assert.equal(ready, true);
+
+  const target = parseBrokerEndpoint(endpoint);
+  const responseLine = await new Promise((resolve, reject) => {
+    const socket = net.createConnection({ path: target.path });
+    socket.setEncoding("utf8");
+    let buffer = "";
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error("Timed out waiting for -32600 response from broker."));
+    }, 3000);
+    socket.on("connect", () => {
+      socket.write("null\n");
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline !== -1) {
+        clearTimeout(timer);
+        socket.end();
+        resolve(buffer.slice(0, newline));
+      }
+    });
+    socket.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  const parsed = JSON.parse(responseLine);
+  assert.equal(parsed.id, null);
+  assert.equal(parsed.error?.code, -32600);
+});
+
+test("session end without sessionId preserves broker when an unscoped active job exists", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+
+  saveBrokerSession(repo, {
+    endpoint: "unix:/tmp/codex-keep-unscoped.sock",
+    sessionDir: makeTempDir()
+  });
+
+  const unscopedJob = {
+    id: "task-unscoped-live",
+    kind: "task",
+    title: "Unscoped Live Task",
+    jobClass: "task",
+    executionMode: "worker",
+    pid: process.pid,
+    status: "running",
+    phase: "running",
+    workspaceRoot: repo,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  };
+  writeJobFile(repo, unscopedJob.id, unscopedJob);
+  saveState(repo, {
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [unscopedJob]
+  });
+
+  const hookResult = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    input: JSON.stringify({ cwd: repo })
+  });
+  assert.equal(hookResult.status, 0, hookResult.stderr);
+  assert.notEqual(loadBrokerSession(repo), null);
+});
+
+test("app-server-broker keeps stream active across async subagent turn/completed notifications", async (t) => {
+  if (!(await canConnectLocalSockets())) {
+    t.skip("local Unix socket connect blocked by sandbox (EPERM)");
+    return;
+  }
+
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "with-async-subagent");
+  initGitRepo(repo);
+
+  const sessionDir = createBrokerSessionDir();
+  const endpoint = createBrokerEndpoint(sessionDir);
+  const pidFile = path.join(sessionDir, "broker.pid");
+  const logFile = path.join(sessionDir, "broker.log");
+  const brokerScript = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
+  const brokerChild = spawnBrokerProcess({
+    scriptPath: brokerScript,
+    cwd: repo,
+    endpoint,
+    pidFile,
+    logFile,
+    env: buildEnv(binDir)
+  });
+
+  t.after(async () => {
+    await sendBrokerShutdown(endpoint).catch(() => {});
+    teardownBrokerSession({ endpoint, pidFile, logFile, sessionDir, pid: brokerChild.pid ?? null });
+  });
+
+  const ready = await waitForBrokerEndpoint(endpoint, 5000);
+  assert.equal(ready, true);
+
+  const client = await CodexAppServerClient.connect(repo, {
+    brokerEndpoint: endpoint,
+    allowDirectFallback: false
+  });
+  try {
+    const notifications = [];
+    let parentCompleted = false;
+    client.setNotificationHandler((msg) => {
+      notifications.push(msg);
+      if (msg.method === "turn/completed" && msg.params?.threadId === "thr_1") {
+        parentCompleted = true;
+      }
+    });
+    const threadRes = await client.request("thread/start", { cwd: repo, sandbox: "read-only" });
+    await client.request("turn/start", {
+      threadId: threadRes.thread.id,
+      input: [{ type: "text", text: "Check async subagent", text_elements: [] }]
+    });
+    await waitFor(() => parentCompleted, { timeoutMs: 4000, intervalMs: 25 });
+    const subCompleted = notifications.find(
+      (msg) => msg.method === "turn/completed" && msg.params?.threadId !== "thr_1"
+    );
+    const parentAnswer = notifications.find(
+      (msg) => msg.method === "item/completed" && msg.params?.item?.type === "agentMessage"
+    );
+    assert.ok(subCompleted);
+    assert.ok(parentAnswer);
+  } finally {
+    await client.close();
+  }
+});
+
+test("transfer delegates the current Claude session directly to native import", () => {
+  const home = makeTempDir();
+  const repo = path.join(home, "repo");
+  const binDir = makeTempDir();
+  const sessionId = "sess-native-transfer";
+  fs.mkdirSync(repo, { recursive: true });
+  const projectDir = path.join(home, ".claude", "projects", "-repo");
+  const sourcePath = path.join(projectDir, `${sessionId}.jsonl`);
+  fs.mkdirSync(projectDir, { recursive: true });
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  fs.writeFileSync(
+    sourcePath,
+    [
+      { type: "custom-title", customTitle: "Native transfer" },
+      { type: "user", cwd: repo, message: { role: "user", content: "Initial request" } },
+      { type: "assistant", cwd: repo, message: { role: "assistant", content: "Initial answer" } },
+      { type: "user", cwd: repo, message: { role: "user", content: "/codex:transfer" } }
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    "utf8"
+  );
+  const result = run("node", [SCRIPT, "transfer", "--json"], {
+    cwd: repo,
+    env: {
+      ...buildEnv(binDir),
+      HOME: home,
+      USERPROFILE: home,
+      CODEX_HOME: path.join(home, ".codex"),
+      CODEX_COMPANION_TRANSCRIPT_PATH: sourcePath
+    }
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  const canonicalSourcePath = fs.realpathSync(sourcePath);
+  assert.equal(payload.threadId, "thr_1");
+  assert.equal(payload.resumeCommand, "codex resume thr_1");
+  assert.equal(payload.sourcePath, canonicalSourcePath);
+  assert.equal(payload.sessionId, sessionId);
+
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(fakeState.threads.length, 1);
+  assert.equal(fakeState.threads[0].ephemeral, false);
+  assert.equal(fakeState.threads[0].name, "Native transfer");
+  assert.equal(fakeState.lastExternalAgentImport.sourcePath, canonicalSourcePath);
+  assert.deepEqual(
+    fakeState.threads[0].visibleMessages.map((message) => message.text),
+    ["Initial request", "Initial answer", "/codex:transfer"]
+  );
+});
+
+test("transfer reports an actionable upgrade error when native import is unsupported", () => {
+  const home = makeTempDir();
+  const repo = path.join(home, "repo");
+  const binDir = makeTempDir();
+  const projectDir = path.join(home, ".claude", "projects", "-repo");
+  const sourcePath = path.join(projectDir, "session.jsonl");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(projectDir, { recursive: true });
+  installFakeCodex(binDir, "external-import-unsupported");
+  initGitRepo(repo);
+  fs.writeFileSync(
+    sourcePath,
+    `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Continue this work." } })}\n`,
+    "utf8"
+  );
+
+  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath, "--json"], {
+    cwd: repo,
+    env: {
+      ...buildEnv(binDir),
+      HOME: home,
+      USERPROFILE: home,
+      CODEX_HOME: path.join(home, ".codex")
+    }
+  });
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /does not support Claude session transfer/);
+  assert.match(result.stderr, /@openai\/codex@latest/);
+});
+
+test("transfer fails visibly when native import completes without a ledger record", () => {
+  const home = makeTempDir();
+  const repo = path.join(home, "repo");
+  const binDir = makeTempDir();
+  const projectDir = path.join(home, ".claude", "projects", "-repo");
+  const sourcePath = path.join(projectDir, "session.jsonl");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(projectDir, { recursive: true });
+  installFakeCodex(binDir, "external-import-fails");
+  initGitRepo(repo);
+  fs.writeFileSync(
+    sourcePath,
+    `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Do not lose this request." } })}\n`,
+    "utf8"
+  );
+
+  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
+    cwd: repo,
+    env: {
+      ...buildEnv(binDir),
+      HOME: home,
+      USERPROFILE: home,
+      CODEX_HOME: path.join(home, ".codex")
+    }
+  });
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /did not record an imported thread/);
+});
+
+test("transfer rejects sources outside the Claude projects directory", () => {
+  const home = makeTempDir();
+  const repo = path.join(home, "repo");
+  const binDir = makeTempDir();
+  const sourcePath = path.join(home, "session.jsonl");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(path.join(home, ".claude", "projects"), { recursive: true });
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(
+    sourcePath,
+    `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Outside source." } })}\n`,
+    "utf8"
+  );
+
+  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
+    cwd: repo,
+    env: { ...buildEnv(binDir), HOME: home, USERPROFILE: home }
+  });
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /only from .*\.claude.*projects/);
+});
+
+test("session start hook exports the Claude session id, transcript path, and plugin data dir", () => {
+  const repo = makeTempDir();
+  const envFile = path.join(makeTempDir(), "claude-env.sh");
+  fs.writeFileSync(envFile, "", "utf8");
+  const pluginDataDir = makeTempDir();
+  const transcriptPath = path.join(repo, "session.jsonl");
+
+  const result = run("node", [SESSION_HOOK, "SessionStart"], {
+    cwd: repo,
+    env: {
+      ...process.env,
+      CLAUDE_ENV_FILE: envFile,
+      CLAUDE_PLUGIN_DATA: pluginDataDir
+    },
+    input: JSON.stringify({
+      hook_event_name: "SessionStart",
+      session_id: "sess-current",
+      transcript_path: transcriptPath,
+      cwd: repo
+    })
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    fs.readFileSync(envFile, "utf8"),
+    `export CODEX_COMPANION_SESSION_ID='sess-current'\nexport CODEX_COMPANION_TRANSCRIPT_PATH='${transcriptPath}'\nexport CLAUDE_PLUGIN_DATA='${pluginDataDir}'\n`
+  );
+});
+
+test("review accepts --background while still running as a tracked review job", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+
+  const launched = run("node", [SCRIPT, "review", "--background", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+
+  assert.equal(launched.status, 0, launched.stderr);
+  const launchPayload = JSON.parse(launched.stdout);
+  assert.equal(launchPayload.review, "Review");
+  assert.match(launchPayload.codex.stdout, /No material issues found/);
+
+  const status = run("node", [SCRIPT, "status"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /# Codex Status/);
+  assert.match(status.stdout, /Codex Review/);
+  assert.match(status.stdout, /completed/);
+});
+
+test("late progress, worker startup and completion cannot recreate a removed session job", async () => {
+  const workspaceRoot = makeTempDir();
+  const id = "task-ended";
+  const logFile = createJobLogFile(workspaceRoot, id, "Task");
+  const job = { workspaceRoot, id, sessionId: "ended", logFile };
+  const progress = createJobProgressUpdater(workspaceRoot, id);
+  const execution = await runTrackedJob(job, async () => {
+    saveState(workspaceRoot, { jobs: [] });
+    appendLogLine(logFile, "late log");
+    progress({ phase: "late" });
+    return { exitStatus: 0, rendered: "late output" };
+  });
+  assert.equal(execution.cancelled, true);
+  await runTrackedJob({ ...job, status: "queued" }, () => assert.fail("removed worker ran"), { requireQueued: true });
+  assert.deepEqual(listJobs(workspaceRoot), []);
+  assert.equal(fs.existsSync(path.join(resolveStateDir(workspaceRoot), "jobs", id + ".json")), false);
+  assert.equal(fs.existsSync(logFile), false);
+});
+
+test("quoting a stop-gate prompt keeps a regular task resumable", () => {
+  const cwd = makeTempDir();
+  const bin = makeTempDir();
+  installFakeCodex(bin);
+  const env = buildEnv(bin);
+  const task = run("node", [SCRIPT, "task", "Explain: Run a stop-gate review of the previous Claude turn."], { cwd, env });
+  assert.equal(task.status, 0, task.stderr);
+  assert.equal(listJobs(cwd)[0].title, "Codex Task");
+  const candidate = run("node", [SCRIPT, "task-resume-candidate", "--json"], { cwd, env });
+  assert.equal(candidate.status, 0, candidate.stderr);
+  assert.equal(JSON.parse(candidate.stdout).available, true);
+});
+
+test("failed SIGTERM leaves a live worker tracked and clears the cancellation request", { skip: process.platform === "win32" }, async (t) => {
+  const cwd = makeTempDir();
+  const simulatedPid = 987654321;
+  const job = { id: "task-denied", status: "running", phase: "running", pid: simulatedPid, jobClass: "task" };
+  saveState(cwd, { jobs: [job] });
+  writeJobFile(cwd, job.id, job);
+  const kill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (signal === 0) return pid === simulatedPid || kill(pid, signal);
+    throw Object.assign(new Error("Permission denied"), { code: "EPERM" });
+  });
+  await assert.rejects(cancelJob({ cwd, jobId: job.id }), /Permission denied/);
+  for (const record of [listJobs(cwd)[0], readStoredJob(cwd, job.id)]) {
+    assert.equal(record.status, "running");
+    assert.equal(record.pid, job.pid);
+    assert.equal(record.cancelRequestedAt, undefined);
+  }
+});
+
+test("a completed job file recovers an interrupted index update without exposing the request", async () => {
+  const cwd = makeTempDir();
+  const worker = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+  await new Promise((resolve) => worker.once("exit", resolve));
+  const job = { id: "task-finished", status: "running", pid: worker.pid, jobClass: "task" };
+  const completedAt = new Date().toISOString();
+  saveState(cwd, { jobs: [job] });
+  writeJobFile(cwd, job.id, {
+    ...job, pid: null, status: "completed", phase: "done", completedAt,
+    summary: "Done", request: { prompt: "private" }, rendered: "output", result: { rawOutput: "output" }
+  });
+  reconcileStaleJobs(cwd);
+  const [entry] = listJobs(cwd);
+  assert.equal(entry.status, "completed");
+  assert.equal(entry.summary, "Done");
+  assert.equal(entry.completedAt, completedAt);
+  assert.equal(entry.pid, null);
+  assert.equal(entry.request, undefined);
+  assert.equal(entry.rendered, undefined);
+  assert.equal(entry.result, undefined);
+});
+
+test("broker cleanup preserves external endpoint directories and their permissions", () => {
+  const external = makeTempDir();
+  if (process.platform !== "win32") fs.chmodSync(external, 0o755);
+  const original = fs.statSync(external).mode;
+  const endpoint = "unix:" + path.join(external, "missing.sock");
+  teardownBrokerSession({ endpoint });
+  assert.equal(fs.statSync(external).mode, original);
+  teardownBrokerSession({ endpoint, sessionDir: external });
+  assert.equal(fs.statSync(external).mode, original);
+  const owned = createBrokerSessionDir();
+  teardownBrokerSession({ sessionDir: owned });
+  assert.equal(fs.existsSync(owned), false);
 });
